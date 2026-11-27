@@ -4,11 +4,12 @@
 ##
 ## The queue alone, over a fake chain: `send` records the call and answers after `delay` as
 ## the crate does (the same `pending` text for the same commitment, so a repeat is the crate's
-## shared in-flight reply), `landed` answers from `onChain`. The timings are short and the
+## shared in-flight reply, and only the first is submitted), `landed` answers from
+## `onChain`. The timings are short and the
 ## checks leave wide margins either side of each bound, so a loaded builder does not turn a
 ## bound into a race.
 
-import std/[strutils, tables]
+import std/[json, strutils, tables]
 import unittest2
 import pkg/[chronos, results]
 import ../src/module/[payers, replies]
@@ -35,6 +36,7 @@ const
 type Fake = ref object
   delay: Duration ## how long a send is out
   sent: seq[RegisterCall] ## every dispatch, in order
+  submitted: seq[string] ## the commitments the crate submitted: a repeat shares its reply
   answers: Table[string, SendOutcome] ## by commitment; default: `pending`, sent
   onChain: seq[string] ## commitments whose membership has landed
   polls: int
@@ -42,11 +44,19 @@ type Fake = ref object
 func commitment(n: int): string =
   toHex(n, 64).toLowerAscii
 
-func pendingOf(c: string): SendOutcome =
-  SendOutcome(
-    answer: Answer.ok("""{"leaf_index":0,"pending":true,"tx_result":"""" & c & "\"}"),
-    sent: snSent,
-  )
+proc pendingOf(c: string): SendOutcome =
+  let text = """{"leaf_index":0,"pending":true,"tx_result":"""" & c & "\"}"
+  SendOutcome(answer: Answer.ok(text), sent: snSent, reply: $(%text))
+
+proc outcomeOf(crateText: string): SendOutcome =
+  ## The crate's text as the module reads it (src/lez_rln_module.nim, `registrationsOf`).
+  let r = Reply(status: rsReply, text: $(%crateText))
+  SendOutcome(answer: answerOf("register_member", r), sent: sentOf(r), reply: r.text)
+
+proc erroredOf(): SendOutcome =
+  ## The crate's reply to a send the wallet failed (lib.rs:1005-1021, wallet.rs:1355-1365).
+  let r = %*{"error": "wallet_ffi error 7", "success": false, "tx_hash": ""}
+  outcomeOf($(%*{"leaf_index": 0, "tx_result": $r, "pending": true}))
 
 proc queue(f: Fake, timing = Short): Registrations =
   let send = proc(call: RegisterCall): Future[SendOutcome] {.async: (raises: []).} =
@@ -55,7 +65,10 @@ proc queue(f: Fake, timing = Short): Registrations =
       await sleepAsync(f.delay)
     except CancelledError:
       return SendOutcome(answer: Answer.err(refusal(fkStopping)), cancelled: true)
-    f.answers.getOrDefault(call.commitment, pendingOf(call.commitment))
+    let o = f.answers.getOrDefault(call.commitment, pendingOf(call.commitment))
+    if o.sent != snNothing and call.commitment notin f.submitted:
+      f.submitted.add call.commitment
+    o
   let landed = proc(config, c: string): Future[bool] {.async: (raises: []).} =
     inc f.polls
     return c in f.onChain
@@ -275,6 +288,31 @@ suite "lez_rln_module registrations, one in flight at a time (G652-G655) [IMPL]"
     # 1600 ms after the repeat (about 2300 ms).
     pause(1250) # about 2000 ms
     check not q.held()
+    waitFor q.stop()
+
+  test "a send the wallet failed: failed, held to the hold's end; its repeat sends nothing":
+    # G653, Fable's addendum §7: the error may have left, so the payer stays held under the
+    # same bound; the caller is told `failed`; a repeat gets the crate's stored reply.
+    let f = fake()
+    f.answers[commitment(1)] = erroredOf()
+    let q = f.queue()
+    let a = waitFor q.register(call(commitment(1)))
+    check a.answer.isErr and a.answer.error.kind == fkFailed
+    check "wallet_ffi error 7" in a.answer.error.detail
+    check a.sent == snSent and q.held() and f.submitted == @[commitment(1)]
+    # Another identity waits behind it, and is answered failed at the bound, nothing sent.
+    let b = waitFor q.register(call(commitment(2)))
+    check b.answer.isErr and "not confirmed" in b.answer.error.detail
+    check f.sent.len == 1 and q.held()
+    pause(300) # about 700 ms after the send
+    let again = waitFor q.register(call(commitment(1)))
+    check again.answer == a.answer and f.sent.len == 2 and f.submitted.len == 1
+    # The repeat left the hold as it was: it ends 1600 ms after the send, not 1600 ms after
+    # the repeat (about 2300 ms).
+    pause(1250) # about 2000 ms
+    check not q.held()
+    discard waitFor q.register(call(commitment(3)))
+    check f.submitted == @[commitment(1), commitment(3)] and q.held()
     waitFor q.stop()
 
   test "6: a full queue answers failed, nothing sent; a waiting identity still joins":

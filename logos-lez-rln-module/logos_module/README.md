@@ -185,9 +185,12 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
     registration is not confirmed and that nothing was sent. It can be retried. 150 s is inside
     rln_module's 190 s deadline.
   - At most four registrations wait. The next one is answered `failed`, nothing sent.
-  - A `wallet_ffi` error at the submission still answers `pending` (with `"success":false` in
-    `tx_result`). Whether the sequencer saw the transaction is not known, so it holds the payer
-    like a send.
+  - A `wallet_ffi` error at the submission is answered `failed`, the wallet's error in its
+    detail (G653). The crate answers it `pending`, with `"success":false` in `tx_result`
+    (upstream draft 244). Whether the sequencer saw the transaction is not known, so it still
+    holds the payer like a send, and the registration may still land: confirm it with
+    `get_membership`. A repeat for that identity within the crate's 300 s gets the same
+    `failed`, and sends nothing.
   - A call for an identity already in flight or waiting shares that call's turn and its answer.
     It is not queued twice.
   - Confirm a registration with `get_membership`, never with the `pending` reply.

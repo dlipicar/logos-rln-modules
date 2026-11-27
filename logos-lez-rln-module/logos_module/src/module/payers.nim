@@ -23,7 +23,11 @@
 ## - **One identity shares a turn.** A call for the identity whose send is out shares that
 ##   send's answer; one for the identity that holds the payer is sent at once (the crate
 ##   shares its own in-flight reply, lib.rs:983-1010, or answers `already_registered`); one for
-##   an identity already waiting joins that waiter.
+##   an identity already waiting joins that waiter. The shared reply is known by its text, and
+##   leaves the hold as it was.
+## - **A send the wallet failed** is answered `failed` (`answerOf`), and still holds the payer
+##   under the same 300 s: it may have left [G653, Fable's addendum §7]. Its repeat gets the
+##   crate's stored reply, answered the same way, and sends nothing.
 ## - **A bounded queue.** At most `maxWaiters` registrations wait; the next call is answered
 ##   `failed`.
 ## - **A caller that has gone never sends.** A waiter with no caller left is dropped, and the
@@ -53,6 +57,10 @@ type
   SendOutcome* = object
     answer*: Answer ## what the caller is told
     sent*: Sent ## what the reply says was done, for the hold
+    reply*: string
+      ## the crate's reply text, as the dispatch answered it; "" when none. A call for the
+      ## holder's identity whose reply is the holder's last one is the crate's shared
+      ## in-flight reply, and sent nothing [G653]
     cancelled*: bool ## the send's invocation was cancelled (destroy): nothing more is known
 
   SendProc* = proc(call: RegisterCall): Future[SendOutcome] {.async: (raises: []), gcsafe.}
@@ -79,7 +87,7 @@ type
     ## The fee payer's turn: the module's own payer, whose nonce every registration uses.
     holder: string ## the identity whose send holds the payer; "" when free
     holdCall: RegisterCall ## its arguments, for the poll
-    lastSent: string ## the answer of the holder's last send, as the crate shares it
+    lastSent: string ## the crate's reply text to the holder's last send, as it shares it
     heldUntil: Moment
     nextPoll: Moment
     sending: Waiter ## the waiter whose dispatch is out; nil when none
@@ -234,15 +242,16 @@ proc run(q: Registrations, p: Payer) {.async: (raises: [CancelledError]).} =
         w.finish(if o.cancelled: o else: stoppingOutcome())
         break
       # A shared call the crate answered with the holder's own `pending` reply sent nothing.
-      let again = shared and o.answer.isOk and o.answer.get == p.lastSent
+      # Its text is compared, not the answer: a send the wallet failed is answered `failed`,
+      # and its repeat is the same stored reply [G653].
+      let again = shared and o.reply.len > 0 and o.reply == p.lastSent
       if o.sent == snNothing or again:
         if not shared:
           p.release()
       else:
         p.heldUntil = Moment.now() + q.timing.holdBound
         p.nextPoll = Moment.now() + q.timing.pollEvery
-        if o.answer.isOk:
-          p.lastSent = o.answer.get
+        p.lastSent = o.reply
       w.finish(o)
       continue
     if p.holder.len == 0 and p.waiters.len == 0:

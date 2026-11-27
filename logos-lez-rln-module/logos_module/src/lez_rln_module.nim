@@ -210,7 +210,8 @@ proc invoke(
 
 proc registrationsOf(m: LezRlnModule): Registrations =
   let send = proc(call: RegisterCall): Future[SendOutcome] {.async: (raises: []).} =
-    ## [G653] `register_member` on its lane; what its reply says was sent.
+    ## [G653] `register_member` on its lane; what its reply says was sent, and the reply's
+    ## text, by which the queue knows the crate's shared in-flight reply.
     let raw = await m.invokeRaw(
       "register_member",
       argsJson([%call.config, %call.payer, %call.commitment, %call.rateLimit]),
@@ -219,8 +220,11 @@ proc registrationsOf(m: LezRlnModule): Registrations =
       return SendOutcome(answer: Answer.err(raw.refused), sent: snNothing)
     if raw.cancelled:
       return SendOutcome(answer: Answer.err(refusal(fkStopping)), cancelled: true)
-    return
-      SendOutcome(answer: answerOf("register_member", raw.reply), sent: sentOf(raw.reply))
+    return SendOutcome(
+      answer: answerOf("register_member", raw.reply),
+      sent: sentOf(raw.reply),
+      reply: (if raw.reply.status == rsReply: raw.reply.text else: ""),
+    )
   let landed = proc(config, commitment: string): Future[bool] {.async: (raises: []).} =
     ## [G652] The membership is on the chain: `get_membership` answers `registered: true`.
     let raw = await m.invokeRaw("get_membership", argsJson([%config, %commitment]))

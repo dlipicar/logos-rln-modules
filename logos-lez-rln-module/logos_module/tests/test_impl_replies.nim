@@ -141,3 +141,37 @@ suite "lez_rln_module replies (plan §3.4) [IMPL]":
     check sentOf(lit("""{"leaf_index":4}""")) == snUnknown
     check sentOf(lit("[]")) == snUnknown
     check sentOf(lit("{")) == snUnknown
+
+  test "a send the wallet failed is failed, with the wallet's error; still read as sent (G653)":
+    # lib.rs:1005-1021 at d9f8b3d5: `pending` around the wallet's JSON text, carried as a
+    # string; wallet.rs:1355-1365: the wallet_ffi error's result.
+    proc pendingAround(r: JsonNode, asText = true): Reply =
+      lit($(%*{"leaf_index": 4, "tx_result": (if asText: %($r) else: r), "pending": true}))
+    let errored = %*{"error": "wallet_ffi error 7", "success": false, "tx_hash": ""}
+    let a = answerOf("register_member", pendingAround(errored))
+    check a.kindOf == fkFailed
+    check a.error.detail ==
+      "the wallet's send failed (wallet_ffi error 7); it may still land, so confirm with " &
+      "get_membership"
+    check sentOf(pendingAround(errored)) == snSent
+    # The same as an object, and a failed result that names a hash.
+    check answerOf("register_member", pendingAround(errored, asText = false)).kindOf ==
+      fkFailed
+    let hashed = %*{"error": "", "success": false, "tx_hash": "ab12"}
+    let h = answerOf("register_member", pendingAround(hashed))
+    check h.kindOf == fkFailed
+    check "(no error given, tx ab12)" in h.error.detail
+    # A long error is cut to the bound.
+    let long = %*{"error": repeat("x", 400), "success": false, "tx_hash": ""}
+    let l = answerOf("register_member", pendingAround(long))
+    check l.kindOf == fkFailed and l.error.detail.len <= MaxDetail
+    # A sent result, an unreadable one, and no result are values, as before.
+    let sent = %*{"error": "", "success": true, "tx_hash": "ab12"}
+    check answerOf("register_member", pendingAround(sent)).isOk
+    let unreadable = """{"leaf_index":4,"tx_result":"ab","pending":true}"""
+    check answerOf("register_member", lit(unreadable)).isOk
+    check answerOf("register_member", lit("""{"leaf_index":4,"pending":true}""")).isOk
+    # Only register_member's replies are read so; and only a pending one.
+    check answerOf("get_membership", pendingAround(errored)).isOk
+    let notPending = $(%*{"leaf_index": 4, "tx_result": $errored, "pending": false})
+    check answerOf("register_member", lit(notPending)).isOk

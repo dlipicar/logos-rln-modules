@@ -8,6 +8,9 @@
 ## 3. the crate's empty text is `failed`, and `register_member`'s refusal object
 ##    `{"error":"<kind>: <reason>"}` is the failure code of its kind;
 ## 4. a value is one JSON document (RFC 8259, checked strictly), else `failed`.
+## And one of the queue's (G653, Fable's addendum §7): a registration whose wallet send failed,
+## which the crate answers `pending` around a result of `"success":false`, is `failed`, with
+## the wallet's error in the detail. `sentOf` still reads it as sent, so the payer stays held.
 ## Pure procedures, so the implementation suite tests them alone.
 
 {.push raises: [], gcsafe.}
@@ -224,6 +227,42 @@ proc refusalOf(doc: JsonNode): Opt[Refusal] =
       return Opt.some(refusal(fk, reason))
   Opt.some(refusal(fkFailed, text))
 
+proc sendFailureOf(doc: JsonNode): Opt[Refusal] =
+  ## [G653] `register_member`'s reply to a send the wallet failed: `pending` true around a
+  ## `tx_result` that says `"success":false` (lib.rs:1005-1021 at d9f8b3d5, and the watcher's
+  ## re-send at lib.rs:763-768; wallet.rs:1355-1365). The crate carries `tx_result` as a
+  ## string holding the wallet's JSON text. Whether the transaction left is not known, so the
+  ## detail says it may still land.
+  let p = doc{"pending"}
+  if p.isNil or p.kind != JBool or not p.getBool:
+    return Opt.none(Refusal)
+  let carried = doc{"tx_result"}
+  if carried.isNil:
+    return Opt.none(Refusal)
+  let r =
+    case carried.kind
+    of JString:
+      parsed(carried.getStr).valueOr:
+        return Opt.none(Refusal)
+    of JObject:
+      carried
+    else:
+      return Opt.none(Refusal)
+  if r.kind != JObject:
+    return Opt.none(Refusal)
+  let ok = r{"success"}
+  if ok.isNil or ok.kind != JBool or ok.getBool:
+    return Opt.none(Refusal)
+  let e = r{"error"}
+  let why = (if not e.isNil and e.kind == JString: e.getStr.strip else: "")
+  let h = r{"tx_hash"}
+  let hash = (if not h.isNil and h.kind == JString: h.getStr.strip else: "")
+  var detail = "the wallet's send failed (" & (if why.len > 0: why else: "no error given")
+  if hash.len > 0:
+    detail.add ", tx " & hash
+  detail.add "); it may still land, so confirm with get_membership"
+  Opt.some(refusal(fkFailed, detail))
+
 proc answerOf*(meth: string, reply: Reply): Answer =
   ## The typed result of `meth`'s reply.
   case reply.status
@@ -265,6 +304,9 @@ proc answerOf*(meth: string, reply: Reply): Answer =
     let r = refusalOf(doc)
     if r.isSome:
       return Answer.err(r.get)
+    let f = sendFailureOf(doc)
+    if f.isSome:
+      return Answer.err(f.get)
   Answer.ok(text)
 
 type Sent* = enum
@@ -281,7 +323,10 @@ proc sentOf*(reply: Reply): Sent =
   ## answers `{"success":false,…}` (wallet.rs:1355-1365), and the crate answers it
   ## `pending:true` and keeps its in-flight entry. Whether the error came before or after the
   ## sequencer saw the transaction is not known, so it is read as sent, like any reply this
-  ## cannot read: the payer is held, the safe side.
+  ## cannot read: the payer is held, the safe side. `answerOf` answers that reply `failed`
+  ## (Fable's addendum §7); the hold is the same. The wallet's error numbers are not sorted
+  ## into sent and not sent: they are the pinned LEZ version's, and a wrong entry would free
+  ## the payer into the race.
   case reply.status
   of rsUnknownMethod:
     return snNothing
