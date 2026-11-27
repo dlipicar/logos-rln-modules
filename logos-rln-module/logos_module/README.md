@@ -78,13 +78,21 @@ true` each configured registry goes through the crate's one pass:
    balance is read every 5 s at first, backing off to 5 min;
 4. `registering`, then `done`.
 
-`get_membership_state` shows the step and its detail (`provisioning: {step, detail}`); no event
-fires on a step change. An unfunded payer is not an `_init` failure: the pass waits, and funding
-the payer clears it without a restart. A pass ends `refused` when the wallet is `failed`, the
-registry is unknown or not deployed, its price cannot be read, a local membership is quarantined,
-or the registration fails for a reason other than a locked keystore. Only a new start runs a new
-pass, which for this module is a restart of the instance; `register_membership` still registers
-by hand.
+`get_membership_state` shows the step and its detail (`provisioning: {step, detail}`). An unfunded
+payer is not an `_init` failure: the pass waits, and funding the payer clears it without a
+restart. The pass's limits, the crate's as it is [IMPL]:
+
+- **No event on a step change.** `membership_state_changed` fires only when a membership record
+  changes, so a consumer that follows the pass polls `get_membership_state`.
+- **No deadline** on the funding wait, nor on the wallet wait.
+- **`refused` ends the pass.** That happens when the wallet is `failed`, the registry is unknown or
+  not deployed, its price cannot be read, a local membership is quarantined, or the registration
+  fails.
+- **A locked keystore at the registration ends the pass too.** The step stays `awaiting_funding`,
+  with the detail `keystore locked`.
+
+After either end, only a new pass registers, and only a start runs one: for this module, a
+restart of the instance. `register_membership` still registers by hand.
 
 **The crate's environment.** The crate reads one variable, `LOGOS_RLN_DISABLE_AUTO_UNLOCK`, as
 present or not. Its auto-unlock is kept on (the owner's Q7 (a)), so `_init` refuses to start when
@@ -128,6 +136,17 @@ is warm cannot be checked. A consumer that must know waits for one of:
 - **The crate's `stop()` detaches workers** still in a registry read. `_destroy` fails every
   outbound call still waiting, runs `stop()`, closes the lanes and waits 200 ms. A worker still
   inside a handler is left to the process's end; its reply is dropped.
+- **`_destroy` leaves a waiting provisioning pass to end by itself** (wrap-as-is; upstream draft
+  236). The funding wait and the wallet wait sleep in 5 s steps that the crate's `stop()` cannot
+  wake, so `stop()` detaches the pass after its 200 ms, and `_destroy` returns without it
+  (`test_impl_destroy_waiting`):
+  - **worst case:** one 5 s step after the stop. The thread then ends on its own; a lez read in
+    flight is failed at once by the closed shim;
+  - **nothing follows the stop:** no lez call and no post. The shim is closed, and the pass checks
+    for the stop before each read;
+  - **its safety rests on two rules:** the Runtime never unloads a library (RUNTIME §3.6, TF-03),
+    and the Module Host ends the process right after `_destroy`. So the thread never runs under
+    an unloaded library. If either rule changes, this limit needs revisiting.
 - **A cancelled call leaves the crate's handler running.** Its reply is dropped when it comes.
 - **A failed lez call is "failed (empty reply)" in the crate's answer.** The crate writes the cause
   (the SDK's text, or the route's refusal) to standard error only, which the Module Host keeps in
@@ -164,8 +183,14 @@ The suites:
 - **Implementation suites** (`tests/test_impl_*`) link the module's procedures and the crate:
   - `test_impl_replies`: the reply mapping, the lez wire, and the start configuration;
   - `test_impl_scaffold`: the scaffold's entry points, with a script standing in for
-    lez_rln_module. It runs the provisioning pass on an unfunded payer through to `done`, and
-    shows `membership_state_changed` from the read-back.
+    lez_rln_module (`tests/support/scaffolddriver.nim`). It runs the provisioning pass on an
+    unfunded payer through to `done`, and shows `membership_state_changed` from the read-back.
+    The script is a stub of the chain: no registry and no transaction. The chain path is
+    N-5d.7's;
+  - `test_impl_destroy_waiting`: `_destroy` while the pass waits for funding, in a process of
+    its own, since a process starts the crate once. `_destroy` returns within 1 s, the pass's
+    thread ends within one 5 s step, no thread of the crate's, the scaffold's or the shim's is
+    left, and nothing reaches lez after it.
 - Each suite runs under orc, refc and orc with `-d:release`, as
   `checks.<system>.rln-module-<suite>-<mode>`; `checks.<system>.rln-crate` runs the crate's own.
 

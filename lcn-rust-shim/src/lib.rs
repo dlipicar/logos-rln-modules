@@ -15,6 +15,7 @@ mod transport;
 pub use error::LogosError;
 pub use transport::{
     lcn_shim_reply, lcn_shim_set_transport, lcn_shim_shutdown, LogosModuleSDK, PluginProxy, Shutdown,
+    REPLY_ERROR, REPLY_NO_CLIENT, REPLY_OK,
 };
 
 /// The abort rule, the same in every build profile (F8): a panic that reaches the shim's own threads, or

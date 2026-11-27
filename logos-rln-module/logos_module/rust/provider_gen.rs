@@ -679,7 +679,9 @@ pub extern "C" fn lcn_provider_lane(method: *const c_char) -> c_int {
 /// 3. run the crate's `stop()`: its workers, no longer blocked on lez, wake and are joined
 ///    inside its 200 ms grace; one still in a read is detached;
 /// 4. run `about_to_unload` (the crate keeps the trait's default) and close the lanes;
-/// 5. wait for the lane workers at most `wait_ms`.
+/// 5. wait for the lane workers at most `wait_ms`, counted from the close: a `stop()` that
+///    spent its whole grace on a detached worker (the funding wait's 5 s sleep) must not leave
+///    the idle lane workers unwaited.
 /// A worker still inside a handler is left to the process's `_exit`; its reply is dropped.
 /// Returns the number of lane workers still running at the deadline.
 #[no_mangle]
@@ -687,7 +689,6 @@ pub extern "C" fn lcn_provider_shutdown(wait_ms: c_int) -> c_int {
     CLOSED.store(true, Ordering::SeqCst);
     let lanes = LANES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(lanes) = lanes else { return 0 };
-    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(0) as u64);
     let _ = logos_rust_sdk::lcn_shim_shutdown(wait_ms);
     if let Some(r) = ensure_installed() {
         logos_rust_sdk::run_or_abort("stop", || (r.dispatch)("stop", &[]));
@@ -695,6 +696,7 @@ pub extern "C" fn lcn_provider_shutdown(wait_ms: c_int) -> c_int {
     }
     let live = Arc::clone(&lanes.live);
     drop(lanes); // closes both lanes: idle workers see a closed channel and exit
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(0) as u64);
     while live.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
