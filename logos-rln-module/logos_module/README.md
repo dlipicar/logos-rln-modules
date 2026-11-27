@@ -182,6 +182,8 @@ The suites:
   (N-5d.7).
 - **Implementation suites** (`tests/test_impl_*`) link the module's procedures and the crate:
   - `test_impl_replies`: the reply mapping, the lez wire, and the start configuration;
+  - `test_impl_calls`: a method call dispatches once, whatever it answers and however it ends
+    (I191), with a fake in place of the lanes;
   - `test_impl_scaffold`: the scaffold's entry points, with a script standing in for
     lez_rln_module (`tests/support/scaffolddriver.nim`). It runs the provisioning pass on an
     unfunded payer through to `done`, and shows `membership_state_changed` from the read-back.

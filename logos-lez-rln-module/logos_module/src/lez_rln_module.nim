@@ -133,28 +133,30 @@ func lezFailure*(r: Refusal): LezRlnFailure =
         Opt.some(r.detail),
   )
 
-template respond[T](R: typedesc[T], a: Result[Answer, InvocationFailure]): untyped =
+proc respond[T](
+    R: typedesc[T], a: Result[Answer, InvocationFailure]
+): Result[T, InvocationFailure] =
   ## The contract's response for `a`: `{ value }`, `{ failure }`, or the invocation's own
-  ## failure (a cancelled call).
+  ## failure (a cancelled call). A proc, so `a` is evaluated once whatever a caller passes
+  ## (I191; rln_module's template form dispatched its calls twice).
   if a.isErr:
-    Result[R, InvocationFailure].err(a.error)
+    return Result[T, InvocationFailure].err(a.error)
+  let answer = a.get
+  if answer.isOk:
+    Result[T, InvocationFailure].ok(
+      T(
+        kind: typeof(default(T).kind).Map_value,
+        arm_Map_value: typeof(default(T).arm_Map_value)(value: answer.get),
+      )
+    )
   else:
-    let answer = a.get
-    if answer.isOk:
-      Result[R, InvocationFailure].ok(
-        R(
-          kind: typeof(default(R).kind).Map_value,
-          arm_Map_value: typeof(default(R).arm_Map_value)(value: answer.get),
-        )
+    Result[T, InvocationFailure].ok(
+      T(
+        kind: typeof(default(T).kind).Map_failure,
+        arm_Map_failure:
+          typeof(default(T).arm_Map_failure)(failure: lezFailure(answer.error)),
       )
-    else:
-      Result[R, InvocationFailure].ok(
-        R(
-          kind: typeof(default(R).kind).Map_failure,
-          arm_Map_failure:
-            typeof(default(R).arm_Map_failure)(failure: lezFailure(answer.error)),
-        )
-      )
+    )
 
 type Raw = object
   ## A lane's reply, or what kept the call from one.

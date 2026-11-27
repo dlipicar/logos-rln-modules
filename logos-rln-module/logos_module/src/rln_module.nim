@@ -23,7 +23,7 @@ import std/[json, os, strutils, tables]
 import pkg/results
 
 import ../generated/rln_module_kit
-import ./module/[replies, lezroute, settings]
+import ./module/[replies, lezroute, settings, calls]
 
 const
   ModuleVersion* = "0.1.0" ## [IMPL] rln_module's own version
@@ -146,70 +146,7 @@ proc onEvent(payload: pointer) {.lcnModuleThread.} =
   if r.isErr:
     log(llWarn, "membership_state_changed was not published: " & $r.error.code)
 
-# Results -------------------------------------------------------------------------------
-
-func classOf(c: FailureClass): RlnFailureClass =
-  case c
-  of fcNotReady: RlnFailureClass(kind: RlnFailureClassKind.Not_ready)
-  of fcTransient: RlnFailureClass(kind: RlnFailureClassKind.Transient)
-  of fcBudgetExhausted: RlnFailureClass(kind: RlnFailureClassKind.Budget_exhausted)
-  of fcPermanent: RlnFailureClass(kind: RlnFailureClassKind.Permanent)
-
-func kindOf(k: FailureKind): RlnFailureKind =
-  let kk =
-    case k
-    of fkUnknownRegistry: RlnFailureKindKind.Unknown_registry
-    of fkUnknownMembership: RlnFailureKindKind.Unknown_membership
-    of fkProviderFailure: RlnFailureKindKind.Provider_failure
-    of fkLocked: RlnFailureKindKind.Locked
-    of fkBadPassword: RlnFailureKindKind.Bad_password
-    of fkNoUsableMembership: RlnFailureKindKind.No_usable_membership
-    of fkAmbiguousSelection: RlnFailureKindKind.Ambiguous_selection
-    of fkInvalidArgument: RlnFailureKindKind.Invalid_argument
-    of fkKeychainUnavailable: RlnFailureKindKind.Keychain_unavailable
-    of fkInternal: RlnFailureKindKind.Internal
-    of fkNotReady: RlnFailureKindKind.Not_ready
-    of fkTransient: RlnFailureKindKind.Transient
-    of fkBudgetExhausted: RlnFailureKindKind.Budget_exhausted
-    of fkPermanent: RlnFailureKindKind.Permanent
-    of fkStopping: RlnFailureKindKind.Stopping
-    of fkTooLarge: RlnFailureKindKind.Too_large
-    of fkMalformedReply: RlnFailureKindKind.Malformed_reply
-  RlnFailureKind(kind: kk)
-
-func rlnFailure*(r: Refusal): RlnFailure =
-  RlnFailure(
-    class: classOf(r.class),
-    kind: kindOf(r.kind),
-    message:
-      if r.message.len == 0:
-        Opt.none(string)
-      else:
-        Opt.some(r.message),
-  )
-
-template respond[T](R: typedesc[T], a: Result[Answer, InvocationFailure]): untyped =
-  ## The contract's response for `a`: `{ value }`, `{ failure }`, or the invocation's own
-  ## failure (a cancelled call).
-  if a.isErr:
-    Result[R, InvocationFailure].err(a.error)
-  else:
-    let answer = a.get
-    if answer.isOk:
-      Result[R, InvocationFailure].ok(
-        R(
-          kind: typeof(default(R).kind).Map_value,
-          arm_Map_value: typeof(default(R).arm_Map_value)(value: answer.get),
-        )
-      )
-    else:
-      Result[R, InvocationFailure].ok(
-        R(
-          kind: typeof(default(R).kind).Map_failure,
-          arm_Map_failure:
-            typeof(default(R).arm_Map_failure)(failure: rlnFailure(answer.error)),
-        )
-      )
+# Calls -------------------------------------------------------------------------------
 
 proc invoke(
     m: RlnModule, meth: string, args: string
@@ -371,9 +308,6 @@ proc destroyModule(m: RlnModule) =
   log(llInfo, "destroyed; lane workers still in a handler: " & $left)
 
 # Methods -----------------------------------------------------------------------------
-
-template call(m: RlnModule, R: typedesc, meth: string, args: openArray[JsonNode]): untyped =
-  respond(R, await m.invoke(meth, argsJson(args)))
 
 proc unlock_keystore(
     m: RlnModule, request: RlnUnlockKeystoreRequest, inv: Invocation
