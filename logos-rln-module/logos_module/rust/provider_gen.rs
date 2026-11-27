@@ -38,6 +38,54 @@ pub fn context() -> Option<RustModuleContext> {
     CONTEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// -- the call census (N-5d.7b; DECISIONS G656) [IMPL] ---------------------------------
+//
+// Counts at the scaffold's points, by method: `entered` (the crate's one entry,
+// `dispatch_impl`), `dropped` (a lane job dropped at the close), `posted_out` and `refused_out`
+// (`scaffold_call`), `event_posted` and `event_dropped` (the emitter). The module reads them
+// once, after `lcn_provider_shutdown`, and writes them in its destroy line. Names and counts
+// only; a method the dispatch does not know is counted as "?".
+
+static CENSUS: Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn tally(point: &str, key: &str) {
+    let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    *c.entry(point.to_string()).or_default().entry(key.to_string()).or_insert(0) += 1;
+}
+
+/// The dispatch's method names, for `entered`'s key.
+const KNOWN: [&str; 19] = [
+    "name",
+    "version",
+    "unlock_keystore",
+    "lock_keystore",
+    "register_membership",
+    "get_membership_state",
+    "get_memberships",
+    "select_membership",
+    "get_merkle_proof",
+    "get_valid_roots",
+    "generate_proof",
+    "validate_proof",
+    "get_epoch_quota",
+    "get_registry_parameters",
+    "provision_wallet_home",
+    "unlock_keystore_auto",
+    "remember_keystore_password",
+    "start",
+    "stop",
+];
+
+/// The census so far, as JSON `{point: {key: n}}`; null only when the text cannot be made.
+/// Free with `lcn_provider_string_free`.
+#[no_mangle]
+pub extern "C" fn lcn_provider_counts() -> *mut c_char {
+    let c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let text = serde_json::to_string(&*c).unwrap_or_else(|_| "{}".into());
+    CString::new(text).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
 // -- the trait --------------------------------------------------------------------
 
 pub trait LiblogosRlnModule: Send + Sync + 'static {
@@ -161,6 +209,7 @@ pub fn install<T: LiblogosRlnModule + Default>() {
         // The Arc is cloned out and the lock released before the handler runs (multi).
         let inst = instance()?;
         let imp: &T = inst.downcast_ref::<T>()?;
+        tally("entered", if KNOWN.contains(&method) { method } else { "?" });
         match method {
             "name" => {
                 arity!(args, 0);
@@ -355,10 +404,11 @@ static POSTER: Mutex<Option<Poster>> = Mutex::new(None);
 /// Set by `_destroy`, never cleared: nothing is posted after it.
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
-fn post_block(callback: PostCallback, ticket: u64, status: u32, text: &str) {
-    let Some(p) = *POSTER.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+/// Whether the block was posted: false with no poster, or once `_destroy` has begun.
+fn post_block(callback: PostCallback, ticket: u64, status: u32, text: &str) -> bool {
+    let Some(p) = *POSTER.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
     if CLOSED.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
     let size = std::mem::size_of::<LcnReply>() + text.len() + 1;
     let node = unsafe { malloc(size) } as *mut LcnReply;
@@ -375,6 +425,7 @@ fn post_block(callback: PostCallback, ticket: u64, status: u32, text: &str) {
         *dst.add(text.len()) = 0;
         (p.post)(p.poster as *mut c_void, callback, node as *mut c_void);
     }
+    true
 }
 
 fn post_reply(ticket: u64, reply: Option<String>) {
@@ -385,7 +436,7 @@ fn post_reply(ticket: u64, reply: Option<String>) {
         Some(s) if s.len() >= u32::MAX as usize => post_block(cb, ticket, 2, ""),
         Some(s) => post_block(cb, ticket, 0, &s),
         None => post_block(cb, ticket, 1, ""),
-    }
+    };
 }
 
 // -- events ---------------------------------------------------------------------------------
@@ -408,12 +459,14 @@ pub fn emit_membership_state_changed(
         serde_json::Value::from(previous),
     ]);
     let event_cb = POSTER.lock().unwrap_or_else(|e| e.into_inner()).map(|p| p.event);
-    if let Some(cb) = event_cb {
-        let text = payload.to_string();
-        if text.len() < u32::MAX as usize {
-            post_block(cb, 0, 0, &text);
+    let posted = match event_cb {
+        Some(cb) => {
+            let text = payload.to_string();
+            text.len() < u32::MAX as usize && post_block(cb, 0, 0, &text)
         }
-    }
+        None => false,
+    };
+    tally(if posted { "event_posted" } else { "event_dropped" }, "membership_state_changed");
 }
 
 // -- outbound calls (rln -> lez_rln_module) -------------------------------------------------
@@ -433,18 +486,27 @@ unsafe extern "C" fn scaffold_call(
     timeout_ms: c_int,
     ticket: u64,
 ) -> c_int {
+    let name = cstr(method);
+    let refuse = |reason: &str| {
+        tally("refused_out", &format!("{name}/{reason}"));
+        1
+    };
     let outbound = POSTER.lock().unwrap_or_else(|e| e.into_inner()).map(|p| p.outbound);
-    let Some(cb) = outbound else { return 1 };
+    let Some(cb) = outbound else { return refuse("no_poster") };
     if CLOSED.load(Ordering::SeqCst) {
-        return 1;
+        return refuse("closed");
     }
     let args = cstr(args_json);
     // The arguments' text as the shim encoded it, kept whole: `a` is a string holding it.
-    let text = serde_json::json!({"a": args, "m": cstr(method), "t": cstr(target)}).to_string();
+    let text = serde_json::json!({"a": args, "m": name, "t": cstr(target)}).to_string();
     if text.len() >= u32::MAX as usize {
-        return 1;
+        return refuse("too_long");
     }
-    post_block(cb, ticket, timeout_ms.max(0) as u32, &text);
+    // A post the close stopped in between was not posted: the shim answers it (1).
+    if !post_block(cb, ticket, timeout_ms.max(0) as u32, &text) {
+        return refuse("closed");
+    }
+    tally("posted_out", &name);
     0
 }
 
@@ -484,6 +546,8 @@ fn lane_worker(rx: Arc<Mutex<Receiver<Job>>>, live: Arc<AtomicUsize>) {
         let Ok(job) = job else { break };
         // A job still queued when `_destroy` closed the lanes is dropped, not run after it.
         if LANES.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            let key = if KNOWN.contains(&job.method.as_str()) { job.method.as_str() } else { "?" };
+            tally("dropped", key);
             continue;
         }
         let reply = logos_rust_sdk::run_or_abort("a provider handler", || {

@@ -23,7 +23,7 @@ import logos_sdk/iface/[accept, surface]
 import logos_sdk/kit/routes
 
 import ../../generated/[rln_module_kit, lez_rln_module_calls]
-import ./lezwire
+import ./[census, lezwire]
 
 export lezwire
 
@@ -162,12 +162,16 @@ template send(h: RouteHandle, req: untyped, timeoutMs: uint64): ShimReply =
 
 proc forward(ticket: uint64, meth, args: string, timeoutMs: uint64) {.async: (raises: []).} =
   let call = decodeCall(meth, args).valueOr:
+    tally("not_sent", meth & "/undecodable")
     answer(ticket, ShimReply(ok: ReplyError, text: error))
     return
   let h = (await ensureRoute()).valueOr:
+    tally("not_sent", meth & "/no_route")
     note("no route to lez_rln_module for " & meth & ": " & error.message.get($error.code))
     answer(ticket, noClient(error.message.get($error.code)))
     return
+  # Counted once here, before the one `send` below (the census, G656).
+  tally("sent", meth)
   let reply =
     case call.kind
     of lcGetValidRoots: send(h, call.getValidRoots, timeoutMs)
@@ -180,6 +184,10 @@ proc forward(ticket: uint64, meth, args: string, timeoutMs: uint64) {.async: (ra
     of lcUseNetwork: send(h, call.useNetwork, timeoutMs)
     of lcGetFeeState: send(h, call.getFeeState, timeoutMs)
     of lcCheckRegistry: send(h, call.checkRegistry, timeoutMs)
+  if reply.ok == ReplyError:
+    # The invocation failed (a route that ended, a provider that stopped): the call may or
+    # may not have reached lez (INTERFACE l.2026), so the census counts it apart.
+    tally("send_failed", meth)
   answer(ticket, reply)
 
 proc onOutbound*(payload: pointer) {.lcnModuleThread.} =
@@ -198,6 +206,7 @@ proc onOutbound*(payload: pointer) {.lcnModuleThread.} =
     try:
       parseJson(text)
     except CatchableError:
+      tally("not_sent", "?/unreadable")
       answer(ticket, ShimReply(ok: ReplyError, text: "an unreadable outbound call"))
       return
   let t = doc{"t"}
@@ -205,10 +214,12 @@ proc onOutbound*(payload: pointer) {.lcnModuleThread.} =
   let a = doc{"a"}
   if t.isNil or m.isNil or a.isNil or t.kind != JString or m.kind != JString or
       a.kind != JString:
+    tally("not_sent", (if not m.isNil and m.kind == JString: m.getStr else: "?") & "/unreadable")
     answer(ticket, ShimReply(ok: ReplyError, text: "an unreadable outbound call"))
     return
   if t.getStr != LezModuleName:
     # rln_module's one route is to lez_rln_module; the gifter is not ported (§3.4).
+    tally("not_sent", m.getStr & "/other_target")
     answer(ticket, noClient("rln_module has no route to it", t.getStr))
     return
   asyncSpawn forward(ticket, m.getStr, a.getStr, timeoutMs)

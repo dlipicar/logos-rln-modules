@@ -17,7 +17,7 @@ import pkg/results
 import logos_sdk/iface/outcome
 
 import ../../generated/rln_module_types
-import ./replies
+import ./[census, replies]
 
 func classOf(c: FailureClass): RlnFailureClass =
   case c
@@ -85,7 +85,10 @@ proc respond*[T](
 
 template call*(m: typed, R: typedesc, meth: string, args: openArray[JsonNode]): untyped =
   ## `meth(args)` on `m`'s lane, answered as `R`, in an `async` handler: one dispatch, through
-  ## `m.invoke(meth, argsText)` at the call's site. Each parameter is used once.
+  ## `m.invoke(meth, argsText)` at the call's site. Each parameter is used once. The call is
+  ## counted as `arrived` (the census, G656) before it is invoked.
   mixin invoke
-  let reply = await m.invoke(meth, argsJson(args))
+  let name = meth
+  tally("arrived", name)
+  let reply = await m.invoke(name, argsJson(args))
   respond(R, reply)

@@ -23,7 +23,7 @@ import std/[json, os, strutils, tables]
 import pkg/results
 
 import ../generated/rln_module_kit
-import ./module/[replies, lezroute, settings, calls]
+import ./module/[replies, lezroute, settings, calls, census]
 
 const
   ModuleVersion* = "0.1.0" ## [IMPL] rln_module's own version
@@ -69,6 +69,8 @@ proc lcnProviderShutdown(waitMs: cint): cint {.importc: "lcn_provider_shutdown",
 
 proc lcnProviderStringFree(s: cstring) {.importc: "lcn_provider_string_free", cdecl.}
 
+proc lcnProviderCounts(): cstring {.importc: "lcn_provider_counts", cdecl.}
+
 proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
 
 var
@@ -80,11 +82,12 @@ var
 # Logging -----------------------------------------------------------------------------
 
 proc log(level: LogLevel, msg: string) =
-  ## The module's own lines, to standard error.
+  ## The module's own lines, to standard error, each in one write: a Module Host's standard
+  ## error is logosd's, shared with the other hosts, and the destroy line is read back (G656).
   if level < logLevel or logLevel == llNone:
     return
   try:
-    stderr.writeLine("rln_module ", $level, ": ", msg)
+    stderr.write("rln_module " & $level & ": " & msg & "\n")
   except IOError:
     discard
 
@@ -123,6 +126,7 @@ proc onEvent(payload: pointer) {.lcnModuleThread.} =
   let (_, _, text) = take(payload)
   let m = current
   if m.isNil or m.destroying:
+    tally("event_unpublished", "membership_state_changed/destroying")
     return
   let ev =
     try:
@@ -140,11 +144,15 @@ proc onEvent(payload: pointer) {.lcnModuleThread.} =
         previous: a[4].getStr,
       )
     except CatchableError as e:
+      tally("event_unpublished", "membership_state_changed/unreadable")
       log(llWarn, "an unreadable membership_state_changed from the crate: " & e.msg)
       return
   let r = m.services.publish(ev)
   if r.isErr:
+    tally("event_unpublished", "membership_state_changed/not_published")
     log(llWarn, "membership_state_changed was not published: " & $r.error.code)
+  else:
+    tally("event_published", "membership_state_changed")
 
 # Calls -------------------------------------------------------------------------------
 
@@ -155,13 +163,17 @@ proc invoke(
   ## crate's handler running; its reply is then dropped.
   type R = Result[Answer, InvocationFailure]
   if m.destroying:
+    tally("refused", meth & "/destroying")
     return R.ok(Answer.err(refusal(fcNotReady, fkStopping)))
   inc nextTicket
   let ticket = nextTicket
   let f = Pending.init("rln_module.invoke")
   pending[ticket] = f
   let rc = lcnProviderDispatch(meth.cstring, args.cstring, ticket)
-  if rc != 0:
+  if rc == 0:
+    tally("dispatched", meth)
+  else:
+    tally("refused", meth & "/rc" & $rc)
     pending.del(ticket)
     return R.ok(
       Answer.err(
@@ -303,9 +315,17 @@ proc destroyModule(m: RlnModule) =
   m.destroying = true
   current = nil
   let left = lcnProviderShutdown(ShutdownWaitMs)
+  # The census is read once the crate's `stop` and every late entry are in (G656).
+  let counts = lcnProviderCounts()
+  let scaffold = if counts.isNil: "" else: $counts
+  lcnProviderStringFree(counts)
   closeRoutes()
   pending.clear()
-  log(llInfo, "destroyed; lane workers still in a handler: " & $left)
+  log(
+    llInfo,
+    "destroyed; lane workers still in a handler: " & $left & "; census " &
+      censusJson(scaffold),
+  )
 
 # Methods -----------------------------------------------------------------------------
 

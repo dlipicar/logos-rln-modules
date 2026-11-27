@@ -37,6 +37,46 @@ pub fn context() -> Option<RustModuleContext> {
     CONTEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// -- the call census (N-5d.7b; DECISIONS G656) [IMPL] ---------------------------------
+//
+// Counts at the scaffold's points, by method: `entered` (the crate's one entry,
+// `dispatch_impl`) and `dropped` (a lane job dropped at the close). The module reads them once,
+// after `lcn_provider_shutdown`, and writes them in its destroy line. Names and counts only; a
+// method the dispatch does not know is counted as "?".
+
+static CENSUS: Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn tally(point: &str, key: &str) {
+    let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    *c.entry(point.to_string()).or_default().entry(key.to_string()).or_insert(0) += 1;
+}
+
+/// The dispatch's method names, for `entered`'s key.
+const KNOWN: [&str; 12] = [
+    "name",
+    "version",
+    "get_valid_roots",
+    "get_merkle_proofs",
+    "register_member",
+    "get_native_balance",
+    "get_membership",
+    "get_registry_bounds",
+    "wallet_status",
+    "use_network",
+    "get_fee_state",
+    "check_registry",
+];
+
+/// The census so far, as JSON `{point: {key: n}}`; null only when the text cannot be made.
+/// Free with `lcn_provider_string_free`.
+#[no_mangle]
+pub extern "C" fn lcn_provider_counts() -> *mut c_char {
+    let c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let text = serde_json::to_string(&*c).unwrap_or_else(|_| "{}".into());
+    CString::new(text).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
 // -- the trait --------------------------------------------------------------------
 
 pub trait LiblogosLezRlnModule: Send + Sync + 'static {
@@ -120,6 +160,7 @@ pub fn install<T: LiblogosLezRlnModule + Default>() {
         // The Arc is cloned out and the lock released before the handler runs (multi).
         let inst = instance()?;
         let imp: &T = inst.downcast_ref::<T>()?;
+        tally("entered", if KNOWN.contains(&method) { method } else { "?" });
         match method {
             "name" => {
                 arity!(args, 0);
@@ -320,6 +361,8 @@ fn lane_worker(rx: Arc<Mutex<Receiver<Job>>>, live: Arc<AtomicUsize>) {
         let Ok(job) = job else { break };
         // A job still queued when `_destroy` closed the lanes is dropped, not run after it.
         if LANES.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            let key = if KNOWN.contains(&job.method.as_str()) { job.method.as_str() } else { "?" };
+            tally("dropped", key);
             continue;
         }
         let reply = logos_rust_sdk::run_or_abort("a provider handler", || {

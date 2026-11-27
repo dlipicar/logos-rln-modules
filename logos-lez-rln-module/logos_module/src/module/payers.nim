@@ -37,12 +37,18 @@
 ## wallet.rs:1208: 64 hex characters with or without `0x`, or base58), and its commitment.
 ##
 ## All of it runs on the module thread. `stop` cancels and awaits the queue's task (destroy).
+##
+## The census (G656) counts each call's take (`queue`: `new`, `joined_sending`,
+## `joined_waiting`, `full`, `stopping`), each caller's end (`caller`: `answered`, `bounded`,
+## `cancelled_waiting`, `cancelled_sending`) and each waiter's end (`waiter`: `send`, `gone`,
+## `stopped`). A waiter is shared by the calls that join it, so its ends are counted apart
+## from its callers'.
 
 {.push raises: [], gcsafe.}
 
 import std/strutils
 import pkg/[chronos, results]
-import ./replies
+import ./[census, replies]
 
 export replies.Sent
 
@@ -202,6 +208,8 @@ proc dropGone(p: Payer) =
   for w in p.waiters:
     if w.callers > 0:
       kept.add w
+    else:
+      tally("waiter", "gone")
   p.waiters = kept
 
 proc run(q: Registrations, p: Payer) {.async: (raises: [CancelledError]).} =
@@ -235,6 +243,7 @@ proc run(q: Registrations, p: Payer) {.async: (raises: [CancelledError]).} =
         p.heldUntil = Moment.now() + q.timing.holdBound
       p.sending = w
       w.dispatched = true
+      tally("waiter", "send")
       w.started.complete()
       let o = await q.send(w.call)
       p.sending = nil
@@ -277,6 +286,7 @@ proc leave(p: Payer, w: Waiter) =
     let i = p.waiters.find(w)
     if i >= 0:
       p.waiters.delete(i)
+      tally("waiter", "gone")
     p.wake.fire()
 
 proc awaitTurn(
@@ -292,6 +302,7 @@ proc awaitTurn(
         turn = await withTimeout(join(w.started), left)
       if not turn and not w.dispatched and not w.done.finished():
         p.leave(w)
+        tally("caller", "bounded")
         return SendOutcome(
           answer: Answer.err(
             refusal(
@@ -304,9 +315,11 @@ proc awaitTurn(
         )
     await join(w.done)
   except CancelledError as e:
+    tally("caller", if w.dispatched: "cancelled_sending" else: "cancelled_waiting")
     p.leave(w)
     raise e
   dec w.callers
+  tally("caller", "answered")
   w.outcome
 
 proc register*(
@@ -315,6 +328,7 @@ proc register*(
   ## `register_member` through the queue. Nothing is awaited before the call is counted, so
   ## a caller cancelled at any await is a caller that has gone (G652).
   if q.stopping:
+    tally("queue", "stopping")
     return stoppingOutcome()
   let arrived = Moment.now()
   let config = accountKey(call.config)
@@ -326,13 +340,16 @@ proc register*(
   if p.sending != nil and p.sending.identity == identity:
     let w = p.sending
     inc w.callers
+    tally("queue", "joined_sending")
     return await q.awaitTurn(p, w, arrived)
   # An identity already waiting: join it.
   for w in p.waiters:
     if w.identity == identity and w.callers > 0:
       inc w.callers
+      tally("queue", "joined_waiting")
       return await q.awaitTurn(p, w, arrived)
   if identity != p.holder and p.waiters.len >= q.timing.maxWaiters:
+    tally("queue", "full")
     return SendOutcome(
       answer: Answer.err(
         refusal(
@@ -349,6 +366,7 @@ proc register*(
     done: Future[void].Raising([CancelledError]).init("lez_rln_module.payers.done"),
   )
   p.waiters.add w
+  tally("queue", "new")
   q.ensureRunner(p)
   await q.awaitTurn(p, w, arrived)
 
@@ -362,6 +380,8 @@ proc stop*(q: Registrations): Future[void] {.async: (raises: []).} =
   if p.sending != nil:
     p.sending.finish(stoppingOutcome())
   for w in p.waiters:
+    if not w.done.finished():
+      tally("waiter", "stopped")
     w.finish(stoppingOutcome())
 
 func waiting*(q: Registrations): int =

@@ -13,7 +13,7 @@
 ## a child (`childCase`), one instance lifetime per process, its state directory 0700.
 
 when defined(posix):
-  import std/[json, monotimes, net, os, posix, strutils, tempfiles, times]
+  import std/[json, monotimes, net, os, posix, strutils, tables, tempfiles, times]
   import unittest2
   import results
   import logos_sdk/cbor
@@ -62,9 +62,15 @@ when defined(posix):
       )
     ).get
 
+  let infoLog = Opt.some(
+    LezRlnConfigLog(
+      level: Opt.some(LezRlnConfigLogLevel(kind: LezRlnConfigLogLevelKind.Info))
+    )
+  ) ## the destroy line, with its census, is written at info
+
   proc configuration(url = Opt.none(string), network = Opt.none(string)): seq[byte] =
     configurationInput(
-      encode(LezRlnConfiguration(sequencer_url: url, network: network)).get
+      encode(LezRlnConfiguration(sequencer_url: url, network: network, log: infoLog)).get
     )
 
   proc describe(f: AbiFailure): string
@@ -200,7 +206,8 @@ when defined(posix):
     )
     # The exports are the ABI's: the scaffold, the shim and the kit's own symbols stay inside.
     for hidden in [
-      "lcn_provider_init", "lcn_provider_dispatch", "lcn_shim_shutdown", "lcn_kit_post",
+      "lcn_provider_init", "lcn_provider_dispatch", "lcn_provider_shutdown",
+      "lcn_provider_counts", "lcn_shim_shutdown", "lcn_kit_post",
       "liblogos_lez_rln_moduleNimMain",
     ]:
       need(l.handle.symAddr(cstring(hidden)) == nil, hidden & " is exported")
@@ -349,16 +356,8 @@ when defined(posix):
     # opens, so no send reaches it for either registration). So "nothing of it dispatched" is
     # read from the module's destroy line instead, which counts the lane workers still in a
     # handler: one, the first's. A second dispatched would be a second worker.
-    let level = LezRlnConfigLogLevel(kind: LezRlnConfigLogLevelKind.Info)
-    let conf = configurationInput(
-      encode(
-        LezRlnConfiguration(
-          sequencer_url: Opt.some(silentSequencer()),
-          log: Opt.some(LezRlnConfigLog(level: Opt.some(level))),
-        )
-      ).get
-    )
-    var m = started(lib(), stateDirFor("parked"), conf)
+    var m =
+      started(lib(), stateDirFor("parked"), configuration(Opt.some(silentSequencer())))
     let first = m.submit("register_member", registration(repeat("01", 32)))
     sleep(300)
     let second = m.submit("register_member", registration(repeat("02", 32)))
@@ -389,6 +388,8 @@ when defined(posix):
     need(took < 2_000, $took & " ms")
     let logged = readFile(logPath)
     need("lane workers still in a handler: 1" in logged, logged)
+    # For the parent's census check: the destroy line, on the child's standard error.
+    stderr.write(logged)
     echo "destroyed over a parked waiter in ", took, " ms"
 
   childCase "L11: the crate's environment refuses the start":
@@ -510,43 +511,174 @@ when defined(posix):
     result = runChild(name, all, 120_000)
     checkpoint(name & ": " & result.describe)
 
+  # The call census (DECISIONS G656; N-5d.7b plan draft 2 §2.3): each case's child writes it
+  # in the module's destroy line, on standard error, which `output` holds.
+  type Census = object
+    left: int ## the lane workers still in a handler at the destroy; -1: unreadable
+    counts: JsonNode
+
+  proc censusLines(output: string): seq[Census] =
+    ## The module's destroy lines in `output`, each with its census.
+    const head = Module & " info: destroyed; lane workers still in a handler: "
+    const sep = "; census "
+    for line in output.splitLines:
+      let at = line.find(head)
+      if at < 0:
+        continue
+      let rest = line[at + head.len .. ^1]
+      let cut = rest.find(sep)
+      var c = Census(left: -1, counts: newJNull())
+      if cut > 0:
+        try:
+          c.left = parseInt(rest[0 ..< cut])
+          c.counts = parseJson(rest[cut + sep.len .. ^1])
+        except CatchableError:
+          discard
+      result.add c
+
+  proc countAt(n: JsonNode, point, key: string): int =
+    n{point}{key}.getInt(0)
+
+  proc keysOf(n: JsonNode, point: string): seq[string] =
+    let o = n{point}
+    if not o.isNil and o.kind == JObject:
+      for k, _ in o.pairs:
+        result.add k
+
+  proc sumOf(n: JsonNode, point: string, prefix = ""): int =
+    for k in n.keysOf(point):
+      if k.startsWith(prefix):
+        result += n.countAt(point, k)
+
+  proc lanesHold(n: JsonNode, m: string, dispatched, left: int, wrong: var seq[string]) =
+    ## Every dispatch of `m` entered the crate or was dropped at the close; with a lane
+    ## worker still in a handler, a job queued behind it may be neither.
+    let e = n.countAt("entered", m) + n.countAt("dropped", m)
+    if (left == 0 and dispatched != e) or dispatched < e:
+      wrong.add m & ": dispatched " & $dispatched & ", entered and dropped " & $e
+
+  proc oneCensus(c: ChildEnd, wrong: var seq[string]): Census =
+    let lines = censusLines(c.output)
+    if lines.len != 1 or lines[0].left < 0 or lines[0].counts.kind != JObject:
+      wrong.add $lines.len & " readable census lines, not one"
+      return Census(left: -1, counts: newJObject())
+    result = lines[0]
+    for k in result.counts.keysOf("census"):
+      wrong.add "census." & k
+    for p in ["entered", "dropped"]:
+      if result.counts.countAt(p, "?") != 0:
+        wrong.add p & " an unknown method"
+
+  proc report(wrong: seq[string], c: ChildEnd): bool =
+    for w in wrong:
+      checkpoint("census: " & w)
+    if wrong.len > 0:
+      checkpoint(c.output)
+    wrong.len == 0
+
+  const Methods = [
+    "get_valid_roots", "get_merkle_proofs", "register_member", "get_native_balance",
+    "get_membership", "get_registry_bounds", "wallet_status", "use_network",
+    "get_fee_state", "check_registry",
+  ]
+
+  proc censusHolds(c: ChildEnd, calls: openArray[(string, int)] = []): bool =
+    ## I4 for the child's one instance, and its arrivals are the case's own `calls`.
+    var wrong: seq[string]
+    let census = oneCensus(c, wrong)
+    let n = census.counts
+    var made = initCountTable[string]()
+    for (m, k) in calls:
+      made.inc(m, k)
+    for m in n.keysOf("arrived"):
+      if m notin Methods:
+        wrong.add "arrived " & m
+    for m in n.keysOf("entered"):
+      if m notin Methods:
+        wrong.add "entered " & m
+    for m in Methods:
+      if n.countAt("arrived", m) != made[m]:
+        wrong.add m & ": arrived " & $n.countAt("arrived", m) & ", the case made " & $made[m]
+      if m != "register_member":
+        let d = n.countAt("dispatched", m & "/handler") + n.sumOf("refused", m & "/handler/")
+        if n.countAt("arrived", m) != d:
+          wrong.add m & ": arrived " & $n.countAt("arrived", m) & ", dispatched and refused " & $d
+      n.lanesHold(m, n.sumOf("dispatched", m & "/"), census.left, wrong)
+    # register_member: every call taken by the queue, every caller and waiter ended once.
+    let q = n.sumOf("queue")
+    if n.countAt("arrived", "register_member") != q:
+      wrong.add "register_member: arrived " & $n.countAt("arrived", "register_member") &
+        ", the queue took " & $q
+    let callers = n.countAt("queue", "new") + n.countAt("queue", "joined_sending") +
+      n.countAt("queue", "joined_waiting")
+    if n.sumOf("caller") != callers:
+      wrong.add "the queue's callers: " & $callers & ", ended " & $n.sumOf("caller")
+    if n.sumOf("waiter") != n.countAt("queue", "new"):
+      wrong.add "the queue's waiters: " & $n.countAt("queue", "new") & ", ended " &
+        $n.sumOf("waiter")
+    let sends = n.countAt("dispatched", "register_member/queue_send") +
+      n.sumOf("refused", "register_member/queue_send/")
+    if n.countAt("waiter", "send") != sends:
+      wrong.add "the queue's sends: " & $n.countAt("waiter", "send") & ", dispatched and refused " &
+        $sends
+    if n.countAt("dispatched", "register_member/handler") != 0:
+      wrong.add "register_member dispatched by its handler"
+    report(wrong, c)
+
   suite "lez_rln_module by path (plan §8) [IMPL]":
     test "its name, its call surface as the contract's, and only the ABI exported":
       check run("identity").passed
 
     test "lifecycle: _init from the typed configuration, wallet_status pending without a wallet, _destroy; every entry on a fresh thread":
-      check run("lifecycle").passed
+      let c = run("lifecycle")
+      check c.passed and c.censusHolds({"wallet_status": 1})
 
     test "a value: the crate's text, unchanged and checked against the contract":
-      check run("a value: get_fee_state's result, unchanged").passed
+      let c = run("a value: get_fee_state's result, unchanged")
+      check c.passed and c.censusHolds({"get_fee_state": 1})
 
     test "condition 1: a value past its method's bound answers too-large":
-      check run("too-large: a value past its bound").passed
+      let c = run("too-large: a value past its bound")
+      check c.passed and c.censusHolds({"get_fee_state": 1})
 
     test "condition 3: the crate's empty reply answers failed":
-      check run("failed: the crate's empty reply").passed
+      let c = run("failed: the crate's empty reply")
+      check c.passed and c.censusHolds({"get_fee_state": 1, "register_member": 1})
 
     test "a request outside the contract is invalid params":
-      check run("a request outside the contract never reaches the crate").passed
+      let c = run("a request outside the contract never reaches the crate")
+      check c.passed and c.censusHolds()
 
     test "use_network answers in its value":
-      check run("use_network answers in its value, without the chain").passed
+      let c = run("use_network answers in its value, without the chain")
+      check c.passed and c.censusHolds({"use_network": 1})
 
     test "a cancelled call, and destroy within its bound with the crate's handler still blocked":
       let c =
         run("a cancelled call, then destroy with the crate's handler still blocked")
       check c.passed and "destroyed in " in c.output
+      check c.censusHolds({"get_fee_state": 1})
 
     test "G652, G655: one payer's registration in flight and another waiting, both cancelled, then destroy within its bound":
       let c = run(
         "one payer: a registration in flight, one waiting, both cancelled, then destroy"
       )
       check c.passed and "destroyed in " in c.output
+      check c.censusHolds({"register_member": 2, "wallet_status": 1})
+      let n = censusLines(c.output)[0].counts
+      # One send, the first's; the second left the queue unsent.
+      check n.countAt("waiter", "send") == 1 and n.countAt("waiter", "gone") == 1
+      check n.countAt("caller", "cancelled_sending") == 1
+      check n.countAt("caller", "cancelled_waiting") == 1
 
     test "G338, G652, G655: destroy over a registration still waiting for its turn: NOT_READY, nothing of it dispatched":
       let c =
         run("one payer: destroy over a waiter still parked, nothing of it dispatched")
       check c.passed and "destroyed over a parked waiter in " in c.output
+      check c.censusHolds({"register_member": 2, "wallet_status": 1})
+      let n = censusLines(c.output)[0].counts
+      # Nothing of the second dispatched: one send, one entry into the crate.
+      check n.countAt("waiter", "send") == 1 and n.countAt("entered", "register_member") == 1
 
     test "L11: a crate variable in the environment refuses the start":
       check run(
@@ -560,19 +692,22 @@ when defined(posix):
       check run("a home is never re-pointed").passed
 
     test "L15: the wallet home 0700 and its files 0600, loose ones tightened":
-      check run("L15: the home 0700, its files 0600").passed
+      let c = run("L15: the home 0700, its files 0600")
+      check c.passed and c.censusHolds()
 
     test "condition 9: no configuration (NULL, 0) is invalid params":
       check run("no configuration (NULL, 0)").passed
 
     test "an empty configuration: the start, an unconfigured home, and wallet_status answers":
-      check run("an empty configuration").passed
+      let c = run("an empty configuration")
+      check c.passed and c.censusHolds({"wallet_status": 1})
 
     test "no state directory: the start is refused":
       check run("no state directory").passed
 
     test "one instance per process: a second start is refused, the first goes on":
-      check run("one instance per process").passed
+      let c = run("one instance per process")
+      check c.passed and c.censusHolds({"wallet_status": 1})
 
   removeDir(stateBase)
 else:

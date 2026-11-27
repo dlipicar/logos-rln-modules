@@ -233,6 +233,24 @@ deployment. On that registry:
   `insufficient-balance`, with nothing spent;
 - after a restart, the payer and the membership read back unchanged.
 
+## The call census
+
+The module counts each call at every point it passes, by method (DECISIONS G656):
+
+| Point | Where |
+|---|---|
+| `arrived` | a method's handler |
+| `dispatched`, `refused` (by reason) | the dispatch onto a lane, by origin: `handler`, the queue's `queue_send` and its `queue_read` |
+| `queue` | each `register_member` the queue takes: `new`, `joined_sending`, `joined_waiting`, `full`, `stopping` |
+| `caller`, `waiter` | each caller's end (`answered`, `bounded`, `cancelled_waiting`, `cancelled_sending`), and each waiter's (`send`, `gone`, `stopped`) |
+| `entered`, `dropped` | the crate's one entry, and a lane job dropped at the close |
+
+A waiter is shared by the calls that join it, so its ends are counted apart from its callers'.
+The counts are written once, in the destroy line on standard error, after the lanes close:
+`lez_rln_module info: destroyed; lane workers still in a handler: N; census {json}`. The line is
+written at `log.level` info. It holds names and counts only. The contract suites check it per
+case, and the end-to-end run checks it across both modules.
+
 ## Tests
 
 - **Contract suites** (`tests/test_contract_*`) drive the library at `LEZ_RLN_LIBRARY` by path, as

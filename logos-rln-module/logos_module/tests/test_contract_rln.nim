@@ -22,7 +22,7 @@ import ./support/keychainguard
 requireBuildUser()
 
 when defined(posix):
-  import std/[json, os, posix, strutils, tempfiles, times]
+  import std/[json, os, posix, strutils, tables, tempfiles, times]
   import unittest2
   import results
   import logos_sdk/cbor
@@ -72,8 +72,15 @@ when defined(posix):
     configurationInput(encode(c).get)
 
   proc plain(): RlnConfiguration =
-    ## No registry, nothing provisioned: nothing reaches lez.
-    RlnConfiguration(epoch_size_sec: 10, provision: false)
+    ## No registry, nothing provisioned: nothing reaches lez. Logged at info: the destroy
+    ## line, with its census, is written at info.
+    RlnConfiguration(
+      epoch_size_sec: 10,
+      provision: false,
+      log: Opt.some(
+        RlnConfigLog(level: Opt.some(RlnConfigLogLevel(kind: RlnConfigLogLevelKind.Info)))
+      ),
+    )
 
   proc describe(f: AbiFailure): string =
     $f.code & " " & f.message.get("") & " " & f.reason
@@ -144,7 +151,8 @@ when defined(posix):
     # The exports are the ABI's: the scaffold, the shim and the kit's own symbols stay inside.
     for hidden in [
       "lcn_provider_init", "lcn_provider_dispatch", "lcn_provider_shutdown",
-      "lcn_shim_reply", "lcn_shim_shutdown", "lcn_shim_set_transport", "lcn_kit_post",
+      "lcn_provider_counts", "lcn_shim_reply", "lcn_shim_shutdown", "lcn_shim_set_transport",
+      "lcn_kit_post",
       "liblogos_rln_moduleNimMain",
     ]:
       need(l.handle.symAddr(cstring(hidden)) == nil, hidden & " is exported")
@@ -346,25 +354,142 @@ when defined(posix):
     result = runChild(name, all, 120_000)
     checkpoint(name & ": " & result.describe)
 
+  # The call census (DECISIONS G656; N-5d.7b plan draft 2 §2.3): each case's child writes it
+  # in the module's destroy line, on standard error, which `output` holds.
+  type Census = object
+    left: int ## the lane workers still in a handler at the destroy; -1: unreadable
+    counts: JsonNode
+
+  proc censusLines(output: string): seq[Census] =
+    ## The module's destroy lines in `output`, each with its census.
+    const head = Module & " info: destroyed; lane workers still in a handler: "
+    const sep = "; census "
+    for line in output.splitLines:
+      let at = line.find(head)
+      if at < 0:
+        continue
+      let rest = line[at + head.len .. ^1]
+      let cut = rest.find(sep)
+      var c = Census(left: -1, counts: newJNull())
+      if cut > 0:
+        try:
+          c.left = parseInt(rest[0 ..< cut])
+          c.counts = parseJson(rest[cut + sep.len .. ^1])
+        except CatchableError:
+          discard
+      result.add c
+
+  proc countAt(n: JsonNode, point, key: string): int =
+    n{point}{key}.getInt(0)
+
+  proc keysOf(n: JsonNode, point: string): seq[string] =
+    let o = n{point}
+    if not o.isNil and o.kind == JObject:
+      for k, _ in o.pairs:
+        result.add k
+
+  proc sumOf(n: JsonNode, point: string, prefix = ""): int =
+    for k in n.keysOf(point):
+      if k.startsWith(prefix):
+        result += n.countAt(point, k)
+
+  proc lanesHold(n: JsonNode, m: string, dispatched, left: int, wrong: var seq[string]) =
+    ## Every dispatch of `m` entered the crate or was dropped at the close; with a lane
+    ## worker still in a handler, a job queued behind it may be neither.
+    let e = n.countAt("entered", m) + n.countAt("dropped", m)
+    if (left == 0 and dispatched != e) or dispatched < e:
+      wrong.add m & ": dispatched " & $dispatched & ", entered and dropped " & $e
+
+  proc oneCensus(c: ChildEnd, wrong: var seq[string]): Census =
+    let lines = censusLines(c.output)
+    if lines.len != 1 or lines[0].left < 0 or lines[0].counts.kind != JObject:
+      wrong.add $lines.len & " readable census lines, not one"
+      return Census(left: -1, counts: newJObject())
+    result = lines[0]
+    for k in result.counts.keysOf("census"):
+      wrong.add "census." & k
+    for p in ["entered", "dropped"]:
+      if result.counts.countAt(p, "?") != 0:
+        wrong.add p & " an unknown method"
+
+  proc report(wrong: seq[string], c: ChildEnd): bool =
+    for w in wrong:
+      checkpoint("census: " & w)
+    if wrong.len > 0:
+      checkpoint(c.output)
+    wrong.len == 0
+
+  const Methods = [
+    "unlock_keystore", "lock_keystore", "unlock_keystore_auto", "remember_keystore_password",
+    "register_membership", "get_membership_state", "get_memberships", "select_membership",
+    "get_merkle_proof", "get_valid_roots", "generate_proof", "validate_proof",
+    "get_epoch_quota", "get_registry_parameters",
+  ]
+
+  proc censusHolds(c: ChildEnd, calls: openArray[(string, int)] = []): bool =
+    ## I1 for the child's one instance, and its arrivals are the case's own `calls`. By
+    ## path nothing reaches lez and no event comes: the outbound and event counts are 0.
+    var wrong: seq[string]
+    let census = oneCensus(c, wrong)
+    let n = census.counts
+    var made = initCountTable[string]()
+    for (m, k) in calls:
+      made.inc(m, k)
+    for m in n.keysOf("arrived"):
+      if m notin Methods:
+        wrong.add "arrived " & m
+    for m in n.keysOf("entered"):
+      if m notin Methods and m notin ["start", "stop"]:
+        wrong.add "entered " & m
+    for m in Methods:
+      if n.countAt("arrived", m) != made[m]:
+        wrong.add m & ": arrived " & $n.countAt("arrived", m) & ", the case made " & $made[m]
+      let d = n.countAt("dispatched", m) + n.sumOf("refused", m & "/")
+      if n.countAt("arrived", m) != d:
+        wrong.add m & ": arrived " & $n.countAt("arrived", m) & ", dispatched and refused " & $d
+      n.lanesHold(m, n.countAt("dispatched", m), census.left, wrong)
+    for m in ["start", "stop"]:
+      if n.countAt("entered", m) != 1:
+        wrong.add m & " entered " & $n.countAt("entered", m) & " times"
+    for p in [
+      "posted_out", "refused_out", "sent", "not_sent", "send_failed", "event_posted",
+      "event_dropped", "event_published", "event_unpublished",
+    ]:
+      if n.sumOf(p) != 0:
+        wrong.add p & " " & $n.sumOf(p) & " by path"
+    report(wrong, c)
+
   suite "rln_module by path (plan §8) [IMPL]":
     test "its name, its call surface as the contract's, and only the ABI exported":
       check run("identity").passed
 
     test "lifecycle: _init from the typed configuration, local reads, _destroy; every entry on a fresh thread":
-      check run("lifecycle").passed
+      let c = run("lifecycle")
+      check c.passed and
+        c.censusHolds(
+          {"lock_keystore": 1, "get_memberships": 1, "get_membership_state": 1}
+        )
 
     test "Q3 (a): a result method's value is the crate's whole success envelope":
-      check run("a result method's value is the crate's whole success envelope").passed
+      let c = run("a result method's value is the crate's whole success envelope")
+      check c.passed and c.censusHolds({"get_epoch_quota": 1})
 
     test "Q3 (a): typed failures, from a tstr reply's error object and a result envelope's error":
-      check run("typed failures from local state").passed
+      let c = run("typed failures from local state")
+      check c.passed and c.censusHolds({"get_membership_state": 2, "validate_proof": 1})
 
     test "the keystore: a locked store is typed; the auto-unlock secret in the state directory":
-      check run("the keystore: locked, then unlocked again").passed
+      let c = run("the keystore: locked, then unlocked again")
+      check c.passed and
+        c.censusHolds(
+          {
+            "lock_keystore": 1, "remember_keystore_password": 1, "unlock_keystore_auto": 1
+          }
+        )
 
     test "the keychain mapping: remember_keystore_password answers keychain_unavailable":
       let c = run("the keychain: remember_keystore_password's typed failure")
-      check c.passed
+      check c.passed and c.censusHolds({"remember_keystore_password": 1})
 
     test "F8.7: a configuration without provision is invalid params":
       check run("F8.7: provision is required").passed
@@ -392,7 +517,8 @@ when defined(posix):
       check run("no state directory").passed
 
     test "one instance per process: a second start is refused, the first goes on":
-      check run("one instance per process").passed
+      let c = run("one instance per process")
+      check c.passed and c.censusHolds({"lock_keystore": 1})
 
   removeDir(stateBase)
 else:

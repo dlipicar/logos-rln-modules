@@ -24,7 +24,7 @@ import std/[json, tables]
 import pkg/results
 
 import ../generated/lez_rln_module_kit
-import ./module/[home, payers, replies]
+import ./module/[census, home, payers, replies]
 
 export home.Settings
 
@@ -70,6 +70,10 @@ proc lcnProviderDispatch(
 
 proc lcnProviderShutdown(waitMs: cint): cint {.importc: "lcn_provider_shutdown", cdecl.}
 
+proc lcnProviderCounts(): cstring {.importc: "lcn_provider_counts", cdecl.}
+
+proc lcnProviderStringFree(s: cstring) {.importc: "lcn_provider_string_free", cdecl.}
+
 proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
 
 var
@@ -80,11 +84,12 @@ var
 # Logging -----------------------------------------------------------------------------
 
 proc log(level: LogLevel, msg: string) =
-  ## The module's own lines, to standard error.
+  ## The module's own lines, to standard error, each in one write: a Module Host's standard
+  ## error is logosd's, shared with the other hosts, and the destroy line is read back (G656).
   if level < logLevel or logLevel == llNone:
     return
   try:
-    stderr.writeLine("lez_rln_module ", $level, ": ", msg)
+    stderr.write("lez_rln_module " & $level & ": " & msg & "\n")
   except IOError:
     discard
 
@@ -167,18 +172,25 @@ type Raw = object
   of false:
     refused: Refusal ## the scaffold refused the call: nothing reached the crate
 
-proc invokeRaw(m: LezRlnModule, meth: string, args: string): Future[Raw] {.async: (raises: []).} =
+proc invokeRaw(
+    m: LezRlnModule, meth: string, args: string, origin: string
+): Future[Raw] {.async: (raises: []).} =
   ## Queues `meth(args)` on its lane and waits for the reply. The dispatch is made before the
   ## first await. A cancelled call leaves the crate's handler running; its reply is then
-  ## dropped.
+  ## dropped. `origin` keeps the census's dispatches apart (G656): `handler`, the queue's
+  ## `queue_send` and its `queue_read`.
   if m.destroying:
+    tally("refused", meth & "/" & origin & "/destroying")
     return Raw(dispatched: false, refused: refusal(fkStopping))
   inc nextTicket
   let ticket = nextTicket
   let f = Pending.init("lez_rln_module.invoke")
   pending[ticket] = f
   let rc = lcnProviderDispatch(meth.cstring, args.cstring, ticket)
-  if rc != 0:
+  if rc == 0:
+    tally("dispatched", meth & "/" & origin)
+  else:
+    tally("refused", meth & "/" & origin & "/rc" & $rc)
     pending.del(ticket)
     return Raw(
       dispatched: false,
@@ -201,7 +213,7 @@ proc invoke(
 ): Future[Result[Answer, InvocationFailure]] {.async: (raises: []).} =
   ## `invokeRaw`, read as the method's typed result.
   type R = Result[Answer, InvocationFailure]
-  let raw = await m.invokeRaw(meth, args)
+  let raw = await m.invokeRaw(meth, args, "handler")
   if not raw.dispatched:
     return R.ok(Answer.err(raw.refused))
   if raw.cancelled:
@@ -217,6 +229,7 @@ proc registrationsOf(m: LezRlnModule): Registrations =
     let raw = await m.invokeRaw(
       "register_member",
       argsJson([%call.config, %call.payer, %call.commitment, %call.rateLimit]),
+      "queue_send",
     )
     if not raw.dispatched:
       return SendOutcome(answer: Answer.err(raw.refused), sent: snNothing)
@@ -229,7 +242,8 @@ proc registrationsOf(m: LezRlnModule): Registrations =
     )
   let landed = proc(config, commitment: string): Future[bool] {.async: (raises: []).} =
     ## [G652] The membership is on the chain: `get_membership` answers `registered: true`.
-    let raw = await m.invokeRaw("get_membership", argsJson([%config, %commitment]))
+    let raw =
+      await m.invokeRaw("get_membership", argsJson([%config, %commitment]), "queue_read")
     if not raw.dispatched or raw.cancelled:
       return false
     let a = answerOf("get_membership", raw.reply)
@@ -318,8 +332,16 @@ proc destroyModule(m: LezRlnModule) {.async: (raises: []).} =
   # The queue's calls hold this module: the cycle ends here, not at the cycle collector.
   m.registrations = nil
   let left = lcnProviderShutdown(ShutdownWaitMs)
+  # The census is read once every late entry is in (G656).
+  let counts = lcnProviderCounts()
+  let scaffold = if counts.isNil: "" else: $counts
+  lcnProviderStringFree(counts)
   pending.clear()
-  log(llInfo, "destroyed; lane workers still in a handler: " & $left)
+  log(
+    llInfo,
+    "destroyed; lane workers still in a handler: " & $left & "; census " &
+      censusJson(scaffold),
+  )
 
 # Methods -----------------------------------------------------------------------------
 
@@ -328,6 +350,7 @@ proc get_valid_roots(
 ): Future[Result[LezRlnGetValidRootsResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
+  tally("arrived", "get_valid_roots")
   let a = await m.invoke("get_valid_roots", argsJson([%request.rln_account_id_hex]))
   respond(LezRlnGetValidRootsResponse, a)
 
@@ -336,6 +359,7 @@ proc get_merkle_proofs(
 ): Future[Result[LezRlnGetMerkleProofsResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
+  tally("arrived", "get_merkle_proofs")
   let a = await m.invoke(
     "get_merkle_proofs",
     argsJson([%request.config_account_id, %request.leaf_indices_json]),
@@ -350,7 +374,9 @@ proc register_member(
   ## [G652] Through the queue: the call may wait for an earlier registration, holding no
   ## thread; the send belongs to the queue.
   type R = Result[Answer, InvocationFailure]
+  tally("arrived", "register_member")
   if m.registrations.isNil:
+    tally("queue", "stopping")
     return respond(LezRlnRegisterMemberResponse, R.ok(Answer.err(refusal(fkStopping))))
   var a = R.err(failure(ecCancelled, "register_member was cancelled"))
   try:
@@ -373,6 +399,7 @@ proc get_native_balance(
 ): Future[Result[LezRlnGetNativeBalanceResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
+  tally("arrived", "get_native_balance")
   let a = await m.invoke("get_native_balance", argsJson([%request.account_id]))
   respond(LezRlnGetNativeBalanceResponse, a)
 
@@ -381,6 +408,7 @@ proc get_membership(
 ): Future[Result[LezRlnGetMembershipResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
+  tally("arrived", "get_membership")
   let a = await m.invoke(
     "get_membership", argsJson([%request.config_account_id, %request.id_commitment_hex])
   )
@@ -391,24 +419,28 @@ proc get_registry_bounds(
 ): Future[Result[LezRlnGetRegistryBoundsResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
+  tally("arrived", "get_registry_bounds")
   let a = await m.invoke("get_registry_bounds", argsJson([%request.config_account_id]))
   respond(LezRlnGetRegistryBoundsResponse, a)
 
 proc wallet_status(
     m: LezRlnModule, request: LezRlnWalletStatusRequest, inv: Invocation
 ): Future[Result[LezRlnWalletStatusResponse, InvocationFailure]] {.async: (raises: []).} =
+  tally("arrived", "wallet_status")
   let a = await m.invoke("wallet_status", argsJson([]))
   respond(LezRlnWalletStatusResponse, a)
 
 proc use_network(
     m: LezRlnModule, request: LezRlnUseNetworkRequest, inv: Invocation
 ): Future[Result[LezRlnUseNetworkResponse, InvocationFailure]] {.async: (raises: []).} =
+  tally("arrived", "use_network")
   let a = await m.invoke("use_network", argsJson([%request.reference]))
   respond(LezRlnUseNetworkResponse, a)
 
 proc get_fee_state(
     m: LezRlnModule, request: LezRlnGetFeeStateRequest, inv: Invocation
 ): Future[Result[LezRlnGetFeeStateResponse, InvocationFailure]] {.async: (raises: []).} =
+  tally("arrived", "get_fee_state")
   let a = await m.invoke("get_fee_state", argsJson([]))
   respond(LezRlnGetFeeStateResponse, a)
 
@@ -417,6 +449,7 @@ proc check_registry(
 ): Future[Result[LezRlnCheckRegistryResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
+  tally("arrived", "check_registry")
   let a = await m.invoke("check_registry", argsJson([%request.config_account_id]))
   respond(LezRlnCheckRegistryResponse, a)
 

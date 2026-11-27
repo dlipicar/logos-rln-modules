@@ -131,6 +131,24 @@ is warm cannot be checked. A consumer that must know waits for one of:
 - or, with no membership, `validate_proof` on a well-formed proof for the current epoch answering
   `invalid` rather than `not_ready`.
 
+## The call census
+
+The module counts each call at every point it passes, by method (DECISIONS G656):
+
+| Point | Where |
+|---|---|
+| `arrived` | a method's handler |
+| `dispatched`, `refused` (by reason) | the dispatch onto a lane |
+| `entered`, `dropped` | the crate's one entry (`start` and `stop` too), and a lane job dropped at the close |
+| `posted_out`, `refused_out` (by reason) | the crate's outbound calls, at the scaffold |
+| `sent`, `not_sent` (by reason), `send_failed` | the same calls on the module thread: sent to lez or not, and the sends whose invocation failed, which may or may not have reached lez |
+| `event_posted`, `event_dropped`, `event_published`, `event_unpublished` | `membership_state_changed`, from the crate to the Runtime |
+
+The counts are written once, in the destroy line on standard error, after the crate's `stop`:
+`rln_module info: destroyed; lane workers still in a handler: N; census {json}`. The line is
+written at `log.level` info. It holds names and counts only. The contract suites check it per
+case, and the end-to-end run checks it across both modules.
+
 ## Limits
 
 - **The crate's `stop()` detaches workers** still in a registry read. `_destroy` fails every
@@ -148,6 +166,12 @@ is warm cannot be checked. A consumer that must know waits for one of:
     and the Module Host ends the process right after `_destroy`. So the thread never runs under
     an unloaded library. If either rule changes, this limit needs revisiting.
 - **A cancelled call leaves the crate's handler running.** Its reply is dropped when it comes.
+  That includes the calls to lez the handler makes: a cancelled `register_membership` still
+  registers, and its `membership_state_changed` still comes. The call to lez is already sent on
+  the route, and what waits for its turn is the dispatch into lez's crate. The crate's own thread
+  owns that call, and the module cannot tell which inbound call it belongs to, so it cannot
+  cancel it. Cancellation promises no rollback, but a provider SHOULD cancel backend work that
+  supports it (INTERFACE l.2112): for this call that SHOULD is not met.
 - **A failed lez call is "failed (empty reply)" in the crate's answer.** The crate writes the cause
   (the SDK's text, or the route's refusal) to standard error only, which the Module Host keeps in
   the module's log.
