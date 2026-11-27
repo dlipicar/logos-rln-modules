@@ -100,6 +100,10 @@ it comes up and kept in the home's `payer.json`. `wallet_status` shows it as `pa
 no other payer. There is no key input, so the operator can neither choose the payer nor move it to
 another node.
 
+**One payer, one instance.** The module sends one registration at a time (see Limits), but it
+sees only its own sends. Never let another wallet, or another lez_rln_module instance, spend from
+this payer.
+
 The first start has one manual step:
 
 1. Start lez_rln_module with its state directory.
@@ -169,6 +173,35 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
 - **A cancelled call leaves the crate's handler running.** Its reply is dropped when it comes.
 - **Each chain-facing call can take the crate's own time:** up to 30 s waiting for the wallet,
   then the sequencer's read bounds. `register_member` submits and does not wait for inclusion.
+- **Registrations go one at a time** (DECISIONS G652-G655). The crate reads the payer's nonce
+  from confirmed state, and its send lock covers the submission only (`wallet.rs:335-347`). Two
+  registrations of different identities inside one settlement window would carry one nonce. Both
+  would answer `pending`, and the sequencer would drop one with nothing said (upstream draft 242).
+  Every registration's fee is paid by the module's own payer, whatever `payer_account_id` names
+  (`lib.rs:426-432`), so they all share that nonce. So `register_member` waits, holding no thread,
+  until the earlier registration is on the chain, or a reply has shown nothing was sent, or 300 s
+  have passed since the last send. While it waits, every other method is served.
+  - A call still waiting after 150 s is answered `failed`, its detail saying that an earlier
+    registration is not confirmed and that nothing was sent. It can be retried. 150 s is inside
+    rln_module's 190 s deadline.
+  - At most four registrations wait. The next one is answered `failed`, nothing sent.
+  - A `wallet_ffi` error at the submission still answers `pending` (with `"success":false` in
+    `tx_result`). Whether the sequencer saw the transaction is not known, so it holds the payer
+    like a send.
+  - A call for an identity already in flight or waiting shares that call's turn and its answer.
+    It is not queued twice.
+  - Confirm a registration with `get_membership`, never with the `pending` reply.
+- **What the queue cannot cover:**
+  - **A transaction slower than 300 s.** The payer is then freed, and the next registration can
+    carry the same nonce (draft 242).
+  - **The queue is in memory.** A restart forgets a registration still unconfirmed. rln_module's
+    pass after a restart sends its first registry first, so it re-tracks that registration. Only
+    another identity sent first can race.
+  - **One payer, one instance.** A payer that another wallet or instance also spends from is not
+    covered.
+- **The queue doubles the chain reads for a registration in flight.** It reads the membership
+  every 2 s on a lane worker, to free the payer once it lands. The crate's own watcher reads the
+  same account meanwhile.
 - **A `pending` reply is not an outcome.** Its `leaf_index` is the leaf the crate planned, not one
   the chain assigned. A transaction the sequencer accepted and then lost (the mempool is in memory,
   so a sequencer restart loses it) answers the same `pending` as a live one. The same process gets

@@ -164,6 +164,17 @@ when defined(posix):
   let feeRequest = encode(LezRlnGetFeeStateRequest()).get
   let statusRequest = encode(LezRlnWalletStatusRequest()).get
 
+  proc registration(commitment: string): seq[byte] =
+    ## A registration of `commitment` in one registry, from one named payer.
+    encode(
+      LezRlnRegisterMemberRequest(
+        config_account_id: repeat("aa", 32),
+        payer_account_id: repeat("bb", 32),
+        id_commitment_hex: commitment,
+        rate_limit: 1,
+      )
+    ).get
+
   # The cases, each run by a child ---------------------------------------------------------
 
   childCase "identity":
@@ -286,6 +297,33 @@ when defined(posix):
     need(took < 2_000, $took & " ms")
     echo "destroyed in ", took, " ms"
 
+  childCase "one payer: a registration in flight, one waiting, both cancelled, then destroy":
+    # [G652, G655] The first is on its lane, blocked reading its registry (no wallet, a
+    # silent sequencer); the second waits for its turn, holding no thread, so wallet_status
+    # still answers. Cancelled, both answer CANCELLED; the queue's task still owns the
+    # first's send, and destroy cancels and awaits it. Under the strict kit
+    # (`-d:lcnKitStrictDestroy`, G438) a descriptor left registered with the module thread's
+    # dispatcher aborts the destroy. The kit does not see tasks or timers:
+    # test_impl_payers checks that `stop` leaves no task (`tasksLeft`).
+    var m =
+      started(lib(), stateDirFor("payers"), configuration(Opt.some(silentSequencer())))
+    let first = m.submit("register_member", registration(repeat("01", 32)))
+    sleep(300)
+    let second = m.submit("register_member", registration(repeat("02", 32)))
+    sleep(300)
+    let s = m.call("wallet_status", statusRequest)
+    conforms("wallet_status", s)
+    for fi in [second, first]:
+      discard m.cancel(fi)
+      let o = m.settle(fi)
+      need(o.code == ecCancelled, $o.code & " " & o.message)
+      need(fi.exactlyOnce)
+    let t0 = getMonoTime()
+    m.stop()
+    let took = (getMonoTime() - t0).inMilliseconds
+    need(took < 2_000, $took & " ms")
+    echo "destroyed in ", took, " ms"
+
   childCase "L11: the crate's environment refuses the start":
     let dir = stateDirFor("env")
     let c = configuration(Opt.some(silentSequencer()))
@@ -390,6 +428,12 @@ when defined(posix):
 
   doAssert getEnv(libraryVar).len > 0, libraryVar & " names the library under test"
   doAssert fileExists(getEnv(contractVar)), contractVar & " names its contract"
+  # Which library ran, from G438's marker (joined, so this source never holds it).
+  echo "the library under test: ",
+    if ("LCN_KIT_STRICT_" & "DESTROY_BUILD") in readFile(getEnv(libraryVar)):
+      "the strict-destroy build"
+    else:
+      "a deployment build"
   let stateBase = createTempDir("lcn-lez-rln-", "")
 
   proc run(name: string, env: openArray[(string, string)] = []): ChildEnd =
@@ -424,6 +468,12 @@ when defined(posix):
     test "a cancelled call, and destroy within its bound with the crate's handler still blocked":
       let c =
         run("a cancelled call, then destroy with the crate's handler still blocked")
+      check c.passed and "destroyed in " in c.output
+
+    test "G652, G655: one payer's registration in flight and another waiting, both cancelled, then destroy within its bound":
+      let c = run(
+        "one payer: a registration in flight, one waiting, both cancelled, then destroy"
+      )
       check c.passed and "destroyed in " in c.output
 
     test "L11: a crate variable in the environment refuses the start":

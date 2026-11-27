@@ -9,7 +9,9 @@
 # The library is a deployment build, its flags stated here:
 # - release, orc [IMPL]: the module is the kit and its own code, and orc is Nim's default.
 #   Nim draft 226 (L13) is a refc fault, so I160's C scan is not run here;
-# - not strict: no `-d:lcnKitStrictDestroy` (G438);
+# - not strict: no `-d:lcnKitStrictDestroy` (G438). `strictStubPackage`, the stub-wallet
+#   library built strict, is a test build only: the contract suite runs against it once more
+#   (G655, destroy with the registration queue's task alive);
 # - `-d:noSignalHandler` and `--import:logos_sdk/base/hostsignals` (G340);
 # - the kit's export list (Darwin) or version script (Linux), and its own `NimMain` prefix,
 #   `liblogos_lez_rln_module`; on Linux `-z defs`, so a symbol nothing provides fails the
@@ -101,6 +103,7 @@ let
       pname,
       wallet,
       description,
+      strict ? false,
     }:
     nimDerivation {
       inherit pname;
@@ -122,6 +125,7 @@ let
         ${extraPaths}
         mkdir -p build
         nim c --hints:off --mm:orc -d:release -d:noSignalHandler \
+          ${lib.optionalString strict "-d:lcnKitStrictDestroy"} \
           --import:logos_sdk/base/hostsignals \
           ${exportsFlag} ${crateFlags wallet} ${definesLink} \
           --app:lib --nimMainPrefix:liblogos_lez_rln_module \
@@ -144,8 +148,17 @@ let
         install -Dm644 build/configuration-declaration.cbor $out/configuration-declaration.cbor
         install -Dm644 lez_rln_module.cddl $out/lez_rln_module.cddl
         install -Dm644 lez_rln_module_configuration.cddl $out/lez_rln_module_configuration.cddl
-        # [DECISIONS G438] A deployment build: no strict-destroy kit, no test hooks.
-        for marker in LCN_KIT_STRICT_DESTROY_BUILD LCN_TEST_HOOKS_BUILD; do
+        # [DECISIONS G438] A deployment build: no strict-destroy kit, no test hooks. The
+        # strict test build must hold the first, so a strict run cannot pass for the other.
+        ${lib.optionalString strict ''
+          if ! grep -qaF LCN_KIT_STRICT_DESTROY_BUILD $out/lib/${libName}; then
+            echo "the strict build lacks LCN_KIT_STRICT_DESTROY_BUILD" >&2
+            exit 1
+          fi
+        ''}
+        for marker in ${
+          lib.optionalString (!strict) "LCN_KIT_STRICT_DESTROY_BUILD"
+        } LCN_TEST_HOOKS_BUILD; do
           if grep -rlaF "$marker" $out; then
             echo "the package holds $marker" >&2
             exit 1
@@ -166,6 +179,13 @@ let
     pname = "lez-rln-module-stub-wallet";
     wallet = stubWallet;
     description = "lez_rln_module linked with the crate's no-wallet `wallet_ffi` stub, for its contract suites";
+  };
+  # The same, built with the strict-destroy kit (G438): a test build, never deployed.
+  strictStubPackage = mkLibrary {
+    pname = "lez-rln-module-stub-wallet-strict";
+    wallet = stubWallet;
+    strict = true;
+    description = "lez_rln_module, stub wallet and the strict-destroy kit, for the contract suite";
   };
 
   # The suites (plan §8): every tests/test_*.nim under each memory manager, as the merge gate
@@ -191,8 +211,36 @@ let
     refc = "--mm:refc";
     orc-release = "--mm:orc -d:release";
   };
+  suite =
+    {
+      name,
+      file,
+      flags,
+      library,
+    }:
+    nimDerivation {
+      inherit name;
+      src = testSrc;
+      buildPhase = ''
+        runHook preBuild
+        ${extraPaths}
+        export LEZ_RLN_LIBRARY=${library}/lib/${libName}
+        export LEZ_RLN_CONTRACT=${library}/lez_rln_module.cddl
+        export HOME=$TMPDIR
+        nim c -r --hints:off ${flags} ${linkFor file} \
+          --nimcache:$TMPDIR/nimcache --outdir:$TMPDIR/out tests/${file}
+        runHook postBuild
+      '';
+    };
   checks = {
     lez-rln-module-stub-names = stubNames;
+    # [G655] The contract suite once more, against the strict-destroy build.
+    lez-rln-module-test_contract_lez_rln-strict = suite {
+      name = "lez-rln-module-test_contract_lez_rln-strict";
+      file = "test_contract_lez_rln.nim";
+      flags = modes.orc;
+      library = strictStubPackage;
+    };
   }
   // lib.listToAttrs (
     lib.concatMap (
@@ -202,19 +250,9 @@ let
         let
           name = "lez-rln-module-${lib.removeSuffix ".nim" file}-${mode}";
         in
-        lib.nameValuePair name (nimDerivation {
-          inherit name;
-          src = testSrc;
-          buildPhase = ''
-            runHook preBuild
-            ${extraPaths}
-            export LEZ_RLN_LIBRARY=${stubPackage}/lib/${libName}
-            export LEZ_RLN_CONTRACT=${stubPackage}/lez_rln_module.cddl
-            export HOME=$TMPDIR
-            nim c -r --hints:off ${flags} ${linkFor file} \
-              --nimcache:$TMPDIR/nimcache --outdir:$TMPDIR/out tests/${file}
-            runHook postBuild
-          '';
+        lib.nameValuePair name (suite {
+          inherit name file flags;
+          library = stubPackage;
         })
       ) modes
     ) testFiles
@@ -238,6 +276,7 @@ in
   inherit
     package
     stubPackage
+    strictStubPackage
     stubWallet
     checks
     devPaths

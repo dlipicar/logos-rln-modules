@@ -115,6 +115,8 @@ lez_rln.get_registry_bounds_response =
 ; Idempotent registration: `{"already_registered":true,"leaf_index":N}`, or the submitted
 ; transaction `{"leaf_index":N,"pending":true,"tx_result":…}`, not waited for. "" for
 ; `payer_account_id` is the module's own payer. Codes: the five refusals.
+; Registrations are serialized, since every one's fee is paid by the module's own payer, and
+; a call may wait up to 150 s for an earlier one (DECISIONS G652-G655).
 lez_rln.register_member_request = {
   config_account_id: lez_rln.account_ref,
   payer_account_id: lez_rln.account_ref,

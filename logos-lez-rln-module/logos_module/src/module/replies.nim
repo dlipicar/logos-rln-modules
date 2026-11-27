@@ -267,6 +267,51 @@ proc answerOf*(meth: string, reply: Reply): Answer =
       return Answer.err(r.get)
   Answer.ok(text)
 
+type Sent* = enum
+  ## What a `register_member` reply says the crate did (src/module/payers.nim).
+  snNothing ## nothing was sent: a refusal, `already_registered`, the crate's error answer
+  snSent ## a transaction was submitted: `{"pending":true,…}`
+  snUnknown ## the reply does not say; read as sent
+
+proc sentOf*(reply: Reply): Sent =
+  ## [IMPL; G653] Whether `register_member`'s reply shows a transaction may have gone out
+  ## (lib.rs:940-1031 at d9f8b3d5). The crate's empty answer is nothing sent: every path to
+  ## it returns before the submission, or after one `send_generic_tx` reported empty, whose
+  ## in-flight entry the crate removes. A `wallet_ffi` error is not that path: the wallet
+  ## answers `{"success":false,…}` (wallet.rs:1355-1365), and the crate answers it
+  ## `pending:true` and keeps its in-flight entry. Whether the error came before or after the
+  ## sequencer saw the transaction is not known, so it is read as sent, like any reply this
+  ## cannot read: the payer is held, the safe side.
+  case reply.status
+  of rsUnknownMethod:
+    return snNothing
+  of rsTooLong:
+    return snUnknown
+  of rsReply:
+    discard
+  let outer = parsed(reply.text).valueOr:
+    return snUnknown
+  case outer.kind
+  of JObject:
+    return snNothing # the SDK's rejection: the dispatch refused the arguments
+  of JString:
+    discard
+  else:
+    return snUnknown
+  let text = outer.getStr
+  if text.len == 0:
+    return snNothing
+  let doc = parsed(text).valueOr:
+    return snUnknown
+  if doc.kind != JObject:
+    return snUnknown
+  if refusalOf(doc).isSome or doc.hasKey("already_registered"):
+    return snNothing
+  let p = doc{"pending"}
+  if not p.isNil and p.kind == JBool and p.getBool:
+    return snSent
+  snUnknown
+
 proc argsJson*(args: openArray[JsonNode]): string =
   ## The dispatch's argument array.
   var a = newJArray()

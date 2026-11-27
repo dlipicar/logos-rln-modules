@@ -120,3 +120,24 @@ suite "lez_rln_module replies (plan §3.4) [IMPL]":
   test "argsJson is the dispatch's argument array":
     check argsJson([%"a", %3]) == """["a",3]"""
     check argsJson([]) == "[]"
+
+  test "sentOf: what a register_member reply says was sent (G653)":
+    # Submitted: the crate's `pending` reply, and its in-flight placeholder.
+    check sentOf(lit("""{"leaf_index":4,"tx_result":"ab","pending":true}""")) == snSent
+    check sentOf(lit("""{"leaf_index":4,"pending":true}""")) == snSent
+    # Nothing sent: a refusal, already_registered, the crate's empty text, the SDK's
+    # rejection, no such method.
+    check sentOf(lit("""{"error":"insufficient_balance: 3 < 5"}""")) == snNothing
+    check sentOf(lit("""{"error":"something new"}""")) == snNothing
+    check sentOf(lit("""{"leaf_index":4,"already_registered":true}""")) == snNothing
+    check sentOf(lit("")) == snNothing
+    check sentOf(Reply(status: rsReply, text: """{"code":-32602,"message":"x"}""")) ==
+      snNothing
+    check sentOf(Reply(status: rsUnknownMethod)) == snNothing
+    # Anything else is read as sent.
+    check sentOf(Reply(status: rsTooLong)) == snUnknown
+    check sentOf(Reply(status: rsReply, text: "not json")) == snUnknown
+    check sentOf(lit("""{"leaf_index":4,"pending":false}""")) == snUnknown
+    check sentOf(lit("""{"leaf_index":4}""")) == snUnknown
+    check sentOf(lit("[]")) == snUnknown
+    check sentOf(lit("{")) == snUnknown

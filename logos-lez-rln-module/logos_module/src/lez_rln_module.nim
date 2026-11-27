@@ -10,9 +10,13 @@
 ##
 ## `_init` checks the configuration, prepares the wallet home (src/module/home.nim), and
 ## starts the scaffold, whose `on_context_ready` (the crate's wallet bring-up, on its own
-## thread) `_init` awaits with a bound. `_destroy` closes the lanes and waits 200 ms at most
-## (F8.2): a handler still blocked, and the bring-up thread (no stop flag, L8), are left to
-## the process's `_exit`. Placement `hosted_dynamic`, a process of its own (plan §3.2).
+## thread) `_init` awaits with a bound. `_destroy` stops the registration queue (its tasks
+## cancelled and awaited), then closes the lanes and waits 200 ms at most (F8.2): a handler
+## still blocked, and the bring-up thread (no stop flag, L8), are left to the process's
+## `_exit`. Placement `hosted_dynamic`, a process of its own (plan §3.2).
+##
+## `register_member` goes through src/module/payers.nim: one registration in flight at a time,
+## since every registration's fee is paid by the module's own payer (DECISIONS G652-G655).
 
 {.push raises: [], gcsafe.}
 
@@ -20,7 +24,7 @@ import std/[json, tables]
 import pkg/results
 
 import ../generated/lez_rln_module_kit
-import ./module/[home, replies]
+import ./module/[home, payers, replies]
 
 export home.Settings
 
@@ -48,6 +52,7 @@ type
     settings: Settings
     home: string
     destroying: bool
+    registrations: Registrations ## [G652] one registration in flight; nil once destroyed
 
 proc lcnKitPost(
   poster: pointer, fn: PostCallback, payload: pointer
@@ -151,14 +156,21 @@ template respond[T](R: typedesc[T], a: Result[Answer, InvocationFailure]): untyp
         )
       )
 
-proc invoke(
-    m: LezRlnModule, meth: string, args: string
-): Future[Result[Answer, InvocationFailure]] {.async: (raises: []).} =
-  ## Queues `meth(args)` on its lane and waits for the reply. A cancelled call leaves the
-  ## crate's handler running; its reply is then dropped.
-  type R = Result[Answer, InvocationFailure]
+type Raw = object
+  ## A lane's reply, or what kept the call from one.
+  cancelled: bool ## the wait was cancelled; the crate's handler runs on, its reply dropped
+  case dispatched: bool
+  of true:
+    reply: Reply
+  of false:
+    refused: Refusal ## the scaffold refused the call: nothing reached the crate
+
+proc invokeRaw(m: LezRlnModule, meth: string, args: string): Future[Raw] {.async: (raises: []).} =
+  ## Queues `meth(args)` on its lane and waits for the reply. The dispatch is made before the
+  ## first await. A cancelled call leaves the crate's handler running; its reply is then
+  ## dropped.
   if m.destroying:
-    return R.ok(Answer.err(refusal(fkStopping)))
+    return Raw(dispatched: false, refused: refusal(fkStopping))
   inc nextTicket
   let ticket = nextTicket
   let f = Pending.init("lez_rln_module.invoke")
@@ -166,22 +178,63 @@ proc invoke(
   let rc = lcnProviderDispatch(meth.cstring, args.cstring, ticket)
   if rc != 0:
     pending.del(ticket)
-    return R.ok(
-      Answer.err(
-        refusal(
-          if rc == -1: fkStopping else: fkFailed,
-          "the scaffold refused the call (" & $rc & ")",
-        )
-      )
+    return Raw(
+      dispatched: false,
+      refused: refusal(
+        if rc == -1: fkStopping else: fkFailed,
+        "the scaffold refused the call (" & $rc & ")",
+      ),
     )
   let reply =
     try:
       await f
     except CancelledError:
       pending.del(ticket)
-      return R.err(failure(ecCancelled, meth & " was cancelled"))
+      return Raw(dispatched: true, cancelled: true)
   pending.del(ticket)
-  R.ok(answerOf(meth, reply))
+  Raw(dispatched: true, reply: reply)
+
+proc invoke(
+    m: LezRlnModule, meth: string, args: string
+): Future[Result[Answer, InvocationFailure]] {.async: (raises: []).} =
+  ## `invokeRaw`, read as the method's typed result.
+  type R = Result[Answer, InvocationFailure]
+  let raw = await m.invokeRaw(meth, args)
+  if not raw.dispatched:
+    return R.ok(Answer.err(raw.refused))
+  if raw.cancelled:
+    return R.err(failure(ecCancelled, meth & " was cancelled"))
+  R.ok(answerOf(meth, raw.reply))
+
+# The registration queue's three calls (src/module/payers.nim) -----------------------------
+
+proc registrationsOf(m: LezRlnModule): Registrations =
+  let send = proc(call: RegisterCall): Future[SendOutcome] {.async: (raises: []).} =
+    ## [G653] `register_member` on its lane; what its reply says was sent.
+    let raw = await m.invokeRaw(
+      "register_member",
+      argsJson([%call.config, %call.payer, %call.commitment, %call.rateLimit]),
+    )
+    if not raw.dispatched:
+      return SendOutcome(answer: Answer.err(raw.refused), sent: snNothing)
+    if raw.cancelled:
+      return SendOutcome(answer: Answer.err(refusal(fkStopping)), cancelled: true)
+    return
+      SendOutcome(answer: answerOf("register_member", raw.reply), sent: sentOf(raw.reply))
+  let landed = proc(config, commitment: string): Future[bool] {.async: (raises: []).} =
+    ## [G652] The membership is on the chain: `get_membership` answers `registered: true`.
+    let raw = await m.invokeRaw("get_membership", argsJson([%config, %commitment]))
+    if not raw.dispatched or raw.cancelled:
+      return false
+    let a = answerOf("get_membership", raw.reply)
+    if a.isErr:
+      return false
+    try:
+      let doc = parseJson(a.get)
+      return doc.kind == JObject and doc{"registered"}.getBool(false)
+    except CatchableError:
+      return false
+  Registrations.new(send, landed)
 
 # Lifecycle ---------------------------------------------------------------------------
 
@@ -245,12 +298,19 @@ proc initModule(
     "started; wallet home " & home & ", sequencer " &
       settings.sequencerUrl.get("(unset)"),
   )
-  R.ok(LezRlnModule(services: init.services, settings: settings, home: home))
+  let m = LezRlnModule(services: init.services, settings: settings, home: home)
+  m.registrations = m.registrationsOf()
+  R.ok(m)
 
-proc destroyModule(m: LezRlnModule) =
+proc destroyModule(m: LezRlnModule) {.async: (raises: []).} =
   ## §3.8: the kit has already answered the calls still outstanding NOT_READY and
-  ## cancelled their handlers (G338). The lanes close; a reply that comes later is dropped.
+  ## cancelled their handlers (G338). [G655] The registration queue's tasks are cancelled
+  ## and awaited first (its sends, its polls and their timers); then the lanes close, and a
+  ## reply that comes later is dropped.
   m.destroying = true
+  await m.registrations.stop()
+  # The queue's calls hold this module: the cycle ends here, not at the cycle collector.
+  m.registrations = nil
   let left = lcnProviderShutdown(ShutdownWaitMs)
   pending.clear()
   log(llInfo, "destroyed; lane workers still in a handler: " & $left)
@@ -281,17 +341,25 @@ proc register_member(
 ): Future[Result[LezRlnRegisterMemberResponse, InvocationFailure]] {.
     async: (raises: [])
 .} =
-  let a = await m.invoke(
-    "register_member",
-    argsJson(
-      [
-        %request.config_account_id,
-        %request.payer_account_id,
-        %request.id_commitment_hex,
-        %request.rate_limit,
-      ]
-    ),
-  )
+  ## [G652] Through the queue: the call may wait for an earlier registration, holding no
+  ## thread; the send belongs to the queue.
+  type R = Result[Answer, InvocationFailure]
+  if m.registrations.isNil:
+    return respond(LezRlnRegisterMemberResponse, R.ok(Answer.err(refusal(fkStopping))))
+  var a = R.err(failure(ecCancelled, "register_member was cancelled"))
+  try:
+    let o = await m.registrations.register(
+      RegisterCall(
+        config: request.config_account_id,
+        payer: request.payer_account_id,
+        commitment: request.id_commitment_hex,
+        rateLimit: request.rate_limit,
+      )
+    )
+    if not o.cancelled:
+      a = R.ok(o.answer)
+  except CancelledError:
+    discard
   respond(LezRlnRegisterMemberResponse, a)
 
 proc get_native_balance(
