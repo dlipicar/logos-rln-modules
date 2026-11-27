@@ -337,16 +337,18 @@ when defined(posix):
 
   childCase "one payer: destroy over a waiter still parked, nothing of it dispatched":
     # [G338 as amended, G652, G655] This case alone departs from bypath as it is: it calls
-    # `_MODULE_destroy` itself, on a fresh thread, as a Runtime that destroys with an
-    # invocation outstanding would. bypath's `stop` drains first, as a Module Host does. A
-    # conforming Runtime cancels its admitted invocations before it drains and destroys
-    # (INTERFACE l.2114), so through logosd a parked waiter leaves CANCELLED, which the case
-    # above covers. Here the kit's teardown meets the queue. The first registration, its
-    # caller cancelled, is on its lane, blocked reading its registry. The second still waits
-    # for its turn, its 150 s bound set. Destroy cancels that handler and completes it
-    # NOT_READY, inside the kit's 2 s (UnwindMs). Under the strict kit a descriptor left
-    # registered aborts the destroy. The module's destroy line counts the lane workers still in
-    # a handler: one, the first's. A second dispatched would be a second worker.
+    # `_MODULE_destroy` itself, on a fresh thread. bypath's `stop` drains first, as a Module
+    # Host does. Before destroy a conforming Runtime requests cancellation or applies its drain
+    # policy (INTERFACE l.2114); ours requests cancellation (G338), so through logosd a parked
+    # waiter leaves CANCELLED, as the case above shows. This case is a Runtime that destroys
+    # with the waiter outstanding. Here the kit's teardown meets the queue. The first
+    # registration, its caller cancelled, is on its lane, blocked reading its registry. The
+    # second still waits for its turn, its 150 s bound set. Destroy cancels that handler and
+    # completes it NOT_READY, inside the kit's 2 s (UnwindMs). Under the strict kit a
+    # descriptor left registered aborts the destroy. The stub wallet counts no sends (it never
+    # opens, so no send reaches it for either registration). So "nothing of it dispatched" is
+    # read from the module's destroy line instead, which counts the lane workers still in a
+    # handler: one, the first's. A second dispatched would be a second worker.
     let level = LezRlnConfigLogLevel(kind: LezRlnConfigLogLevelKind.Info)
     let conf = configurationInput(
       encode(
