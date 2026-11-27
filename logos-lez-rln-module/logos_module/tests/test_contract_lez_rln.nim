@@ -315,10 +315,16 @@ when defined(posix):
       dir / "wallet-home" / "wallet_config.json",
       $(%*{"sequencer_addr": "http://127.0.0.1:1"}),
     )
+    let before = readFile(dir / "wallet-home" / "wallet_config.json")
     let c = configuration(Opt.some(silentSequencer()))
     let s = lib().start(input(stateDir = cstring(dir), configuration = c))
     need(s.isErr and s.error.code == ecModule, "started")
     need("never re-pointed" in s.error.message.get(""), s.error.message.get(""))
+    # Refused, not rewritten: the home still names its own sequencer.
+    need(
+      readFile(dir / "wallet-home" / "wallet_config.json") == before,
+      "the home's config was rewritten",
+    )
 
   childCase "L15: the home 0700, its files 0600":
     let dir = stateDirFor("modes")

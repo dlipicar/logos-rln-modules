@@ -88,21 +88,36 @@ The module needs a state directory, and its wallet lives in `<state_dir>/wallet-
   shape, with the 10 M gas limit a registration needs. **`network`** labels that sequencer
   (`network.json`) and requires `sequencer_url`.
 - **A home is never re-pointed.** A start whose configuration names another sequencer or network
-  than the home's fails. Start with a new state directory to move chains.
+  than the home's fails with `MODULE_ERROR` ("a home is never re-pointed"), and the home is left
+  as it was. Start with a new state directory to move chains.
 - **With neither set**, the home has no configuration. The wallet stays `pending` until
   `use_network` binds the home to a network of the crate's table.
 
+### The payer
+
+Registrations are paid from one account: the crate's own, derived from the wallet the first time
+it comes up and kept in the home's `payer.json`. `wallet_status` shows it as `payer`. In v1 there is
+no other payer. There is no key input, so the operator can neither choose the payer nor move it to
+another node.
+
+The first start has one manual step:
+
+1. Start lez_rln_module with its state directory.
+2. Read the payer: `wallet_status`'s `payer`, or `<state_dir>/wallet-home/payer.json`. The account
+   does not exist before that first bring-up, so it cannot be funded in advance.
+3. Fund it with a public transfer on the module's chain.
+4. Then provision: rln_module's registration calls `register_member`.
+
 Two things to know about the state directory:
 
-- **The wallet's keys are in plaintext** (`storage.json`), and the file modes are the whole
-  protection. The module makes the home 0700, sets its process's file mask to 077 before the
+- **The payer's key is only there, in plaintext** (`storage.json`), and the file modes are the
+  whole protection. The module makes the home 0700, sets its process's file mask to 077 before the
   wallet opens, and tightens any of the home's files with group or other bits to 0600 at every
-  start. A backup of the state directory holds keys that can spend.
+  start (`payer.json` included).
 - **The wallet's recovery phrase is dropped.** The crate creates the wallet without keeping the
   phrase `wallet_ffi` returns (`wallet.rs:1040`), so a lost state directory loses the payer's funds.
-  *(Open, with planning: whether v1 takes a `payer_key_file` the operator keeps a backup of. Until
-  then the payer is the crate's own derived account, funded by a transfer to the `payer` that
-  `wallet_status` shows.)*
+  Fund the payer with only what its registrations need. A backup of the state directory is a
+  secret that can spend: keep it as one.
 
 **The crate's environment is refused.** The crate also reads `LEE_WALLET_HOME_DIR`,
 `LEZ_RLN_SEQUENCER`, `LEZ_RLN_NETWORK`, `LEZ_RLN_PAYER` and `LEZ_RLN_PAYER_KEY`, each of which would
@@ -139,6 +154,11 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
 - **A cancelled call leaves the crate's handler running.** Its reply is dropped when it comes.
 - **Each chain-facing call can take the crate's own time:** up to 30 s waiting for the wallet,
   then the sequencer's read bounds. `register_member` submits and does not wait for inclusion.
+- **`register_member` needs a registry deployed on the module's chain, and against one it is not
+  yet verified.** The public-send test (below) runs on a chain with no registry: there
+  `check_registry` answers `not_deployed`, `register_member` answers `failed`, and nothing is
+  spent. The registry call itself, its nonce and the rules for a registration in flight are
+  tested only once the plan's N-5d.7 deploys the RLN programs on a local chain.
 
 ## Tests
 
@@ -148,8 +168,32 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
   use the stub-wallet library, and a fake sequencer on loopback for `get_fee_state`.
 - **Implementation suites** (`tests/test_impl_*`) link the module's procedures, and the crate
   with the stub wallet: the reply mapping, the wallet home, and the scaffold's entry points.
+  `test_impl_crate_home` has the crate provision a home itself, and checks that our
+  `wallet_config.json` and `network.json` are the crate's, as JSON.
 - Each suite runs under orc, refc and orc with `-d:release`, as `checks.<system>.lez-rln-module-<suite>-<mode>`.
 
 ```bash
 nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-lez-rln-module/logos_module' --override-input logos-core-nim 'git+file:///path/to/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd'
+```
+
+### The public-send test
+
+[`live/public-send/`](live/public-send/) runs the real library (the `lez-rln-module` package)
+against LEZ's stock sequencer on loopback (`lez-sequencer`). It is not a Nix check: it starts
+processes and listens on a port. The test:
+
+1. checks that the module and the test's driver (`driver.c`, LEZ's `wallet_ffi`) load one
+   `wallet_ffi`, by store path;
+2. makes a test account with LEZ's own code;
+3. funds it at genesis in a scratch copy of the sequencer's debug config, with a 1 s block
+   (logos-lez-rln `dev.sh`'s two edits; the pinned derivations are not touched);
+4. starts the module, funds its payer by a public transfer, and checks `check_registry`
+   (`not_deployed`), `register_member` (`failed`), the unchanged balance and the home's modes;
+5. with the module stopped, sends from the module's own wallet home back to the test account.
+
+Build `driver.c` against the `wallet-ffi` package (`-I$W/include -L$W/lib -lwallet_ffi
+-Wl,-rpath,$W/lib`) and `public_send.nim` with the module's `nimble.paths`. Then run:
+
+```bash
+LEZ_RLN_MODULE=<lez-rln-module> LEZ_SEQUENCER=<lez-sequencer> LEZ_WALLET_FFI=<wallet-ffi> PUBLIC_SEND_DRIVER=<driver> PUBLIC_SEND_TEST=<public_send> live/public-send/public-send.sh <a new work directory>
 ```
