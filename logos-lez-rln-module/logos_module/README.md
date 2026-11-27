@@ -108,6 +108,21 @@ The first start has one manual step:
 3. Fund it with a public transfer on the module's chain.
 4. Then provision: rln_module's registration calls `register_member`.
 
+**How much a registration needs.** At submission the crate checks that the payer holds the
+registry's price plus a fee reserve, and refuses with `insufficient-balance`, naming the amount,
+when it does not (`lib.rs:649-690`):
+
+- the price: `price_per_unit × rate_limit` (`get_registry_bounds`);
+- the reserve: `10,000,000 × next_base_fee_exec_ceiling + 100,000 × next_base_fee_stor_ceiling`.
+  That is the wallet's gas limit (`wallet.rs:103`) and a storage allowance, at the next block's
+  base-fee ceilings (`get_fee_state`).
+
+What is charged is the price, plus the gas the registration uses times the base fees of the block
+it lands in, plus any tip. N-5d.7a's local runs were charged 74.3–74.4 million per registration in
+fees, at base fees of 8. The base fee rises under load, so fund with headroom over the formula at
+the time. logos-lez-rln's `rate_limit × price_per_unit + 6.5e8` (`tools/deployments/README.md:55`)
+is one observation of it, not a rule.
+
 Two things to know about the state directory:
 
 - **The payer's key is only there, in plaintext** (`storage.json`), and the file modes are the
@@ -154,11 +169,29 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
 - **A cancelled call leaves the crate's handler running.** Its reply is dropped when it comes.
 - **Each chain-facing call can take the crate's own time:** up to 30 s waiting for the wallet,
   then the sequencer's read bounds. `register_member` submits and does not wait for inclusion.
-- **`register_member` needs a registry deployed on the module's chain, and against one it is not
-  yet verified.** The public-send test (below) runs on a chain with no registry: there
-  `check_registry` answers `not_deployed`, `register_member` answers `failed`, and nothing is
-  spent. The registry call itself, its nonce and the rules for a registration in flight are
-  tested only once the plan's N-5d.7 deploys the RLN programs on a local chain.
+- **A `pending` reply is not an outcome.** Its `leaf_index` is the leaf the crate planned, not one
+  the chain assigned. A transaction the sequencer accepted and then lost (the mempool is in memory,
+  so a sequencer restart loses it) answers the same `pending` as a live one. The same process gets
+  that reply back for 300 s (the in-flight entry, `lib.rs:983-1010`). After that, or from a new
+  process, a call sends again, and a retry does not pay twice.
+
+## The registry
+
+The module neither builds, ships nor checks the registry's programs. A registry is named by the
+ids of its deployment: `check_registry`, `get_registry_bounds` and `register_member` take its
+config account. Whether a deployed program is the published source is for that registry's
+operator to establish, with upstream's reproducible build.
+
+Our tests ran against a registry we deployed locally from logos-lez-rln `b51af739`, built without
+Docker, on a loopback chain (N-5d.7a, 2026-11-27, Linux and macOS). They ran against no production
+deployment. On that registry:
+
+- a registration landed and was charged once (the price plus the fee);
+- a repeat answered `already_registered`, and nothing was spent;
+- the same identity sent twice at once made one transaction and one charge;
+- a wrong registry id answered a typed `failed`, and an unfunded payer a typed
+  `insufficient-balance`, with nothing spent;
+- after a restart, the payer and the membership read back unchanged.
 
 ## Tests
 
