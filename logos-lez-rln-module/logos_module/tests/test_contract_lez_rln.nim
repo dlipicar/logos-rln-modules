@@ -20,7 +20,9 @@ when defined(posix):
   import logos_sdk/commitment
   import logos_sdk/iface/[accept, payload, provider]
   import logos_sdk/kit/rc_types
-  import logos_sdk/testing/[bypath, kitruntime]
+  import logos_sdk/abi/types
+  import logos_sdk/base/entrymarks
+  import logos_sdk/testing/[bypath, freshthread, kitruntime]
   import ../generated/[lez_rln_module_types, lez_rln_module_configuration_types]
 
   const
@@ -74,6 +76,15 @@ when defined(posix):
 
   proc describe(f: AbiFailure): string =
     $f.code & " " & f.message.get("") & " " & f.reason
+
+  type Destroying = object
+    lib: ptr Library
+    context: ptr LogosModuleContext
+
+  proc destroyOn(arg: pointer) {.cdecl, lcnNoNimHeap: "unpacks its arguments".} =
+    ## `_MODULE_destroy` on a fresh thread, as bypath's `stop` calls it, without its drain.
+    let a = cast[ptr Destroying](arg)
+    a.lib.destroy(a.context)
 
   proc freshAndDistinct(threads: seq[int]): bool =
     for i, t in threads:
@@ -324,6 +335,60 @@ when defined(posix):
     need(took < 2_000, $took & " ms")
     echo "destroyed in ", took, " ms"
 
+  childCase "one payer: destroy over a waiter still parked, nothing of it dispatched":
+    # [G338 as amended, G652, G655] This case alone departs from bypath as it is: it calls
+    # `_MODULE_destroy` itself, on a fresh thread, as a Runtime that destroys with an
+    # invocation outstanding would. bypath's `stop` drains first, as a Module Host does. A
+    # conforming Runtime cancels its admitted invocations before it drains and destroys
+    # (INTERFACE l.2114), so through logosd a parked waiter leaves CANCELLED, which the case
+    # above covers. Here the kit's teardown meets the queue. The first registration, its
+    # caller cancelled, is on its lane, blocked reading its registry. The second still waits
+    # for its turn, its 150 s bound set. Destroy cancels that handler and completes it
+    # NOT_READY, inside the kit's 2 s (UnwindMs). Under the strict kit a descriptor left
+    # registered aborts the destroy. The module's destroy line counts the lane workers still in
+    # a handler: one, the first's. A second dispatched would be a second worker.
+    let level = LezRlnConfigLogLevel(kind: LezRlnConfigLogLevelKind.Info)
+    let conf = configurationInput(
+      encode(
+        LezRlnConfiguration(
+          sequencer_url: Opt.some(silentSequencer()),
+          log: Opt.some(LezRlnConfigLog(level: Opt.some(level))),
+        )
+      ).get
+    )
+    var m = started(lib(), stateDirFor("parked"), conf)
+    let first = m.submit("register_member", registration(repeat("01", 32)))
+    sleep(300)
+    let second = m.submit("register_member", registration(repeat("02", 32)))
+    sleep(300)
+    conforms("wallet_status", m.call("wallet_status", statusRequest))
+    discard m.cancel(first)
+    let o1 = m.settle(first)
+    need(o1.code == ecCancelled, $o1.code & " " & o1.message)
+    need(not second.quiet, "the second registration ended before the destroy")
+    # The module's destroy line goes to standard error: it is read from a file.
+    let logPath = getEnv(stateVar) / "parked-destroy.log"
+    let saved = dup(2)
+    let fd = posix.open(logPath.cstring, O_WRONLY or O_CREAT or O_TRUNC, Mode(0o600))
+    need(saved >= 0 and fd >= 0, "standard error could not be redirected")
+    discard dup2(fd, 2)
+    discard posix.close(fd)
+    var d = Destroying(lib: addr m.lib, context: m.context)
+    let t0 = getMonoTime()
+    discard onFreshThread(destroyOn, addr d)
+    let took = (getMonoTime() - t0).inMilliseconds
+    m.context = nil
+    discard dup2(saved, 2)
+    discard posix.close(saved)
+    let o2 = m.settle(second)
+    need(o2.code == ecNotReady, $o2.code & " " & o2.message)
+    need("the module was destroyed" in o2.message, o2.message)
+    need(second.exactlyOnce)
+    need(took < 2_000, $took & " ms")
+    let logged = readFile(logPath)
+    need("lane workers still in a handler: 1" in logged, logged)
+    echo "destroyed over a parked waiter in ", took, " ms"
+
   childCase "L11: the crate's environment refuses the start":
     let dir = stateDirFor("env")
     let c = configuration(Opt.some(silentSequencer()))
@@ -475,6 +540,11 @@ when defined(posix):
         "one payer: a registration in flight, one waiting, both cancelled, then destroy"
       )
       check c.passed and "destroyed in " in c.output
+
+    test "G338, G652, G655: destroy over a registration still waiting for its turn: NOT_READY, nothing of it dispatched":
+      let c =
+        run("one payer: destroy over a waiter still parked, nothing of it dispatched")
+      check c.passed and "destroyed over a parked waiter in " in c.output
 
     test "L11: a crate variable in the environment refuses the start":
       check run(

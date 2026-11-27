@@ -32,6 +32,12 @@ const
     pollEvery: 50.milliseconds,
     maxWaiters: 2,
   ) ## for the others: no bound is near
+  Late = Timing(
+    waitBound: 4.seconds,
+    holdBound: 600.milliseconds,
+    pollEvery: 50.milliseconds,
+    maxWaiters: 2,
+  ) ## for a hold that ends by time while a waiter is well inside its bound
 
 type Fake = ref object
   delay: Duration ## how long a send is out
@@ -159,6 +165,24 @@ suite "lez_rln_module registrations, one in flight at a time (G652-G655) [IMPL]"
     let o = waitFor b
     check o.answer == pendingOf(commitment(2)).answer
     check f.sent.len == 2 and q.held()
+    waitFor q.stop()
+
+  test "2: a hold that ends by time with a waiter in line: the waiter is sent then":
+    # [G652] Nothing lands, so only the hold's end frees the payer (payers.nim's release
+    # by time falls through to the dispatch). The waiter is still inside its bound then.
+    let f = fake()
+    let q = f.queue(Late)
+    discard waitFor q.register(call(commitment(1)))
+    let began = Moment.now()
+    let b = q.register(call(commitment(2)))
+    pause(200)
+    check not b.finished() and f.sent.len == 1 and q.held()
+    let o = waitFor b
+    let waited = Moment.now() - began
+    check waited >= 400.milliseconds and waited < 2500.milliseconds
+    check o.answer == pendingOf(commitment(2)).answer and o.sent == snSent
+    check f.sent.len == 2 and f.sent[1].commitment == commitment(2)
+    check q.held() and f.polls > 0
     waitFor q.stop()
 
   test "nothing sent frees the payer at once: a refusal, already_registered":

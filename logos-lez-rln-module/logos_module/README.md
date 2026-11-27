@@ -181,9 +181,10 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
   (`lib.rs:426-432`), so they all share that nonce. So `register_member` waits, holding no thread,
   until the earlier registration is on the chain, or a reply has shown nothing was sent, or 300 s
   have passed since the last send. While it waits, every other method is served.
-  - A call still waiting after 150 s is answered `failed`, its detail saying that an earlier
-    registration is not confirmed and that nothing was sent. It can be retried. 150 s is inside
-    rln_module's 190 s deadline.
+  - A call still waiting for its turn after 150 s is answered `failed`, its detail saying that an
+    earlier registration is not confirmed and that nothing was sent. It can be retried. 150 s is
+    inside rln_module's 190 s deadline. The bound is on the wait for the turn only: once a call is
+    sent, the module does not bound its wait for the send's answer.
   - At most four registrations wait. The next one is answered `failed`, nothing sent.
   - A `wallet_ffi` error at the submission is answered `failed`, the wallet's error in its
     detail (G653). The crate answers it `pending`, with `"success":false` in `tx_result`
@@ -195,8 +196,11 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
     It is not queued twice.
   - Confirm a registration with `get_membership`, never with the `pending` reply.
 - **What the queue cannot cover:**
-  - **A transaction slower than 300 s.** The payer is then freed, and the next registration can
-    carry the same nonce (draft 242).
+  - **A registration not settled 300 s after the module's last send, a re-send by the crate's
+    watcher included.** The payer is then freed, and the next registration can carry the same
+    nonce (draft 242). Until its own 300 s are up, the crate's watcher sends a registration again
+    when its transaction was included but registered nothing (`lib.rs:705, 757-769`). The module
+    does not see that send, so its hold can end while the re-sent transaction is still unsettled.
   - **The queue is in memory.** A restart forgets a registration still unconfirmed. rln_module's
     pass after a restart sends its first registry first, so it re-tracks that registration. Only
     another identity sent first can race.
