@@ -166,12 +166,22 @@ case, and the end-to-end run checks it across both modules.
     and the Module Host ends the process right after `_destroy`. So the thread never runs under
     an unloaded library. If either rule changes, this limit needs revisiting.
 - **A cancelled call leaves the crate's handler running.** Its reply is dropped when it comes.
-  That includes the calls to lez the handler makes: a cancelled `register_membership` still
-  registers, and its `membership_state_changed` still comes. The call to lez is already sent on
-  the route, and what waits for its turn is the dispatch into lez's crate. The crate's own thread
-  owns that call, and the module cannot tell which inbound call it belongs to, so it cannot
-  cancel it. Cancellation promises no rollback, but a provider SHOULD cancel backend work that
-  supports it (INTERFACE l.2112): for this call that SHOULD is not met.
+  That includes the calls to lez the handler makes: a cancelled `get_merkle_proof`, or a cancelled
+  `register_membership` that registers, still runs its lez call to the end, and a registration's
+  `membership_state_changed` still comes. The call to lez is already sent on the route, and what
+  waits for its turn is the dispatch into lez's crate. The crate's own thread owns that call, and
+  the module cannot tell which inbound call it belongs to, so it cannot cancel it. Cancellation
+  promises no rollback, but a provider SHOULD cancel backend work that supports it
+  (INTERFACE l.2112): for this call that SHOULD is not met.
+- **`register_membership` registers nothing while a registry-wide membership is live**
+  (DECISIONS I192). A membership with an empty `rln_identifier`, like the provisioning pass's,
+  backs every scope on its registry (the crate's `scope_matches`). A caller cannot make one:
+  `register_membership` refuses an empty identifier. While such a membership is live (pending,
+  active or in its grace period) and not quarantined, the call answers it for any scope on that
+  registry: its `membership_hash`, with `rate_limit_mismatch: true` if the rate limit asked for
+  differs. It calls nothing on lez, no new membership turns active and no event comes. Once that
+  membership ends (failed, expired or erased), the next call registers. It is the crate's design
+  (`ensure.rs`, `REGISTRY_WIDE`), wrapped as it is.
 - **A failed lez call is "failed (empty reply)" in the crate's answer.** The crate writes the cause
   (the SDK's text, or the route's refusal) to standard error only, which the Module Host keeps in
   the module's log.
