@@ -39,7 +39,7 @@ struct Pending {
 }
 
 enum Msg {
-    Reply { ticket: u64, ok: bool, raw: String },
+    Reply { ticket: u64, ok: c_int, raw: String },
     FailAll,
     Close,
 }
@@ -69,9 +69,20 @@ fn state() -> MutexGuard<'static, State> {
     .unwrap_or_else(|e| e.into_inner())
 }
 
-/// The SDK's reply mapping (plugin.rs `async_call_trampoline`), unchanged.
-fn to_result(ok: bool, raw: String, plugin: String, method: String) -> Result<serde_json::Value, LogosError> {
-    if ok {
+/// What a reply's `ok` says (`lcn_shim_reply`).
+pub const REPLY_ERROR: c_int = 0;
+pub const REPLY_OK: c_int = 1;
+pub const REPLY_NO_CLIENT: c_int = 2;
+
+/// The SDK's reply mapping (plugin.rs `async_call_trampoline`), unchanged, and a reply the kit
+/// marks `REPLY_NO_CLIENT`: the SDK's no-client answer, `LogosError::Other` with its text
+/// (`Failed to create protocol client for …`), which the crates match to drop and rebuild their
+/// client (F8.4).
+fn to_result(ok: c_int, raw: String, plugin: String, method: String) -> Result<serde_json::Value, LogosError> {
+    if ok == REPLY_NO_CLIENT {
+        return Err(LogosError::Other(raw));
+    }
+    if ok != REPLY_ERROR {
         let value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw));
         match crate::args::as_dispatch_rejection(&value) {
             Some(message) => Err(LogosError::PluginCallFailed {
@@ -133,8 +144,10 @@ pub extern "C" fn lcn_shim_set_transport(call: Option<CallFn>, user_data: *mut c
     }
 }
 
-/// A reply from the kit, on any thread: `ok` nonzero with the result's JSON, or zero with an error text
-/// or `{"message": ..}` object. Runs the caller's callback on the shim's callback thread.
+/// A reply from the kit, on any thread: `ok` `REPLY_OK` (1) with the result's JSON; `REPLY_ERROR` (0)
+/// with an error text or `{"message": ..}` object; or `REPLY_NO_CLIENT` (2) with the SDK's no-client
+/// text, for a call the kit has no route for. Any other nonzero `ok` is read as `REPLY_OK`. Runs the
+/// caller's callback on the shim's callback thread.
 #[no_mangle]
 pub extern "C" fn lcn_shim_reply(ticket: u64, ok: c_int, json: *const c_char) {
     let raw = if json.is_null() {
@@ -144,7 +157,7 @@ pub extern "C" fn lcn_shim_reply(ticket: u64, ok: c_int, json: *const c_char) {
     };
     let tx = state().tx.clone();
     if let Some(tx) = tx {
-        let _ = tx.send(Msg::Reply { ticket, ok: ok != 0, raw });
+        let _ = tx.send(Msg::Reply { ticket, ok, raw });
     }
 }
 

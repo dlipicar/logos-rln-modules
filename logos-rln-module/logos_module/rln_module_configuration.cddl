@@ -1,0 +1,45 @@
+; rln_module's configuration schema (CONFIG §2; plan §3.6, DECISIONS G542). A supporting
+; schema, resolved against itself and the common schema only; its root is
+; `rln.configuration` (`lcn-gen kit --configuration-root:rln.configuration`).
+;
+; No environment variable and no file of the crate's own configure the module. `_init`
+; turns these fields into the crate's `start` configuration (liblogos_rln_module.lidl's
+; `start(config_json)` at logos-rln-modules d9f8b3d5) and starts it once. The keystore lives
+; in the state directory. There is no auto-unlock field: the crate's own auto-unlock stays
+; on (Q7 (a)), and the README says what that means.
+
+rln.configuration = {
+  ; The application's rate-limit epoch, in seconds. Every proof generator and verifier of a
+  ; deployment must share it, so it has no default. Not 0.
+  epoch_size_sec: uint32,
+  ; How many epochs from now a proof's epoch may be. Default 1 (the crate's). Not 0.
+  ? max_epoch_gap: uint32,
+  ; The registries whose root windows the module keeps warm, so that `validate_proof` can
+  ; answer for them. Each may override the epoch values for its registry.
+  ? registries: [* rln.config_registry],
+  ; The rate limit a provisioned membership asks for. Default: the crate's. Not 0.
+  ? rate_limit: uint32,
+  ; Whether the module registers a membership on each configured registry that has none.
+  ; Required (F8.7): registering spends the payer's funds, so a configuration says which it
+  ; wants. With `true`, the module waits for lez_rln_module's wallet and for its payer to
+  ; hold the price and a fee reserve, then registers. It waits with no deadline, and
+  ; `get_membership_state` shows where it is.
+  provision: bool,
+  ? log: rln.config_log,
+}
+
+rln.config_registry = {
+  ; A CAIP-10 registry id. `_init` refuses one the crate cannot read.
+  registry_id: tstr .size (1..256),
+  ? epoch_size_sec: uint32,
+  ? max_epoch_gap: uint32,
+}
+
+rln.config_log_level =
+  "trace" / "debug" / "info" / "notice" / "warn" / "error" / "fatal" / "none"
+
+; The module's own log lines, to standard error. Default "warn". The crate writes its own
+; lines to standard error unfiltered.
+rln.config_log = {
+  ? level: rln.config_log_level,
+}
