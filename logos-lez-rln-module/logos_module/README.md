@@ -186,7 +186,10 @@ processes and listens on a port. The test:
    `wallet_ffi`, by store path;
 2. makes a test account with LEZ's own code;
 3. funds it at genesis in a scratch copy of the sequencer's debug config, with a 1 s block
-   (logos-lez-rln `dev.sh`'s two edits; the pinned derivations are not touched);
+   (logos-lez-rln `dev.sh`'s two edits; the pinned derivations are not touched), and turns the
+   metrics exporter off (`"metrics_address": null`): unset, LEZ binds it on 0.0.0.0:9000
+   whatever `--listen-address` says (upstream draft 241). Before the first send it checks that
+   every socket the sequencer holds is on loopback;
 4. starts the module, funds its payer by a public transfer, and checks `check_registry`
    (`not_deployed`), `register_member` (`failed`), the unchanged balance and the home's modes;
 5. with the module stopped, sends from the module's own wallet home back to the test account.

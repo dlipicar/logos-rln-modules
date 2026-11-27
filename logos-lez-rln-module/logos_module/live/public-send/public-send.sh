@@ -70,6 +70,8 @@ cfg = json.load(open(src))
 cfg["home"] = home
 cfg["block_create_timeout"] = "1s"
 cfg["gossip"]["listen_addr"] = "/ip4/127.0.0.1/udp/0/quic-v1"
+# Off: unset, LEZ's metrics exporter listens on 0.0.0.0:9000 (sequencer/core/src/config.rs:128-130, 173-175; upstream draft 241).
+cfg["metrics_address"] = None
 cfg["genesis"] = [
     e for e in cfg["genesis"] if e.get("supply_account", {}).get("account_id") != account_id
 ]
@@ -78,7 +80,7 @@ fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=1)
 PY
-say "2: scratch config: genesis + {account_id: $acct_b58, balance: $genesis_balance}, block_create_timeout 1s, gossip on 127.0.0.1, home $work/seq-home"
+say "2: scratch config: genesis + {account_id: $acct_b58, balance: $genesis_balance}, block_create_timeout 1s, gossip on 127.0.0.1, no metrics exporter, home $work/seq-home"
 
 # 3. The sequencer, and the test account's genesis balance.
 "$LEZ_SEQUENCER/bin/sequencer_service" "$work/sequencer.json" --home "$work/seq-home" \
@@ -95,6 +97,28 @@ for _ in $(seq 1 120); do
   sleep 0.5
 done
 [ $up = yes ] || die "the sequencer did not come up: $(tail -5 "$work/sequencer.log")"
+# Before the first read or send: every inet socket the sequencer holds, TCP and UDP (gossip is
+# QUIC), is on loopback. One "local peer" pair each; the peer is a wildcard or loopback.
+if command -v lsof > /dev/null; then
+  lsof -nP -a -p $seq_pid -i | awk 'NR>1 {n = split($9, a, "->"); print a[1], (n > 1 ? a[2] : "*:*")}' > "$work/sockets"
+elif command -v ss > /dev/null; then
+  ss -Htuanp | grep "pid=$seq_pid," | awk '{print $5, $6}' > "$work/sockets"
+else
+  die "no lsof or ss to list the sequencer's sockets"
+fi
+python3 -I - "$work/sockets" << 'PY' || die "a socket of the sequencer is not on loopback: $(tr '\n' ' ' < "$work/sockets")"
+import sys
+loop = {"127.0.0.1", "[::1]", "::1"}
+pairs = [l.split() for l in open(sys.argv[1]) if l.strip()]
+bad = []
+for local, peer in pairs:
+    if local.rsplit(":", 1)[0] not in loop:
+        bad.append(local)
+    if not peer.endswith(":*") and peer.rsplit(":", 1)[0] not in loop:
+        bad.append(peer)
+sys.exit(1 if bad or not pairs else 0)
+PY
+say "3a: the sequencer's $(wc -l < "$work/sockets" | tr -d ' ') sockets are on loopback"
 balance_of() { "$driver" balance "$1" "$2" 2>> "$work/driver.log" | tail -1; }
 got=""
 for _ in $(seq 1 30); do
