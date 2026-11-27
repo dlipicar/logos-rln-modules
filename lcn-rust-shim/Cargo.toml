@@ -1,0 +1,20 @@
+# lcn-rust-shim: what logos-rln-modules' two crates take from logos-rust-sdk 0.3.0, for a Logos
+# Core kit (plan §2.3, §3.2; DECISIONS G539). The same package name, version and dependencies as
+# logos-rust-sdk 0.3.0 (102f8677, the root `logos-rust-sdk` node of each module's flake.lock), so
+# the crates' Cargo.lock entries (logos-rust-sdk 0.3.0: serde, serde_json) stay valid under
+# --locked. The Nix build places it at <module>/logos-rust-sdk-src, the path the crates'
+# Cargo.toml names, so neither crate changes. No lp_* symbols.
+[package]
+name = "logos-rust-sdk"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "logos_rust_sdk"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

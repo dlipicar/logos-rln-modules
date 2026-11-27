@@ -1,0 +1,32 @@
+; lez_rln_module's configuration schema (CONFIG §2; plan §3.6, DECISIONS G542). A supporting
+; schema, resolved against itself and the common schema only; its root is
+; `lez_rln.configuration` (`lcn-gen kit --configuration-root:lez_rln.configuration`).
+;
+; No environment variable and no file of the crate's own configure the module: the wallet
+; home is `<state_dir>/wallet-home`, and `_init` writes its `wallet_config.json` (and, with a
+; `network`, its `network.json`) from these fields before the wallet's first use, so the
+; crate adopts the home as it stands (wallet.rs:427-455 at logos-rln-modules d9f8b3d5). A
+; home written once is never re-pointed: an `_init` whose `sequencer_url` or `network`
+; differs from the home's fails as a configuration failure.
+
+lez_rln.configuration = {
+  ; The LEZ sequencer's JSON-RPC endpoint, `http://` or `https://`. Absent: no network is
+  ; written, and the wallet waits ("pending") until `use_network` binds the home to a
+  ; network of the crate's table. The wallet never falls back to its own default (the
+  ; public testnet).
+  ? sequencer_url: tstr .size (8..256),
+  ; The CAIP-2 reference of the `logos` network `sequencer_url` serves, lowercase. With it,
+  ; `use_network` refuses a registry on another network; without it the home is the
+  ; operator's and the network is not checked. Only with `sequencer_url`.
+  ? network: tstr .size (1..64),
+  ? log: lez_rln.config_log,
+}
+
+lez_rln.config_log_level =
+  "trace" / "debug" / "info" / "notice" / "warn" / "error" / "fatal" / "none"
+
+; The module's own log lines, to standard error. Default "warn". The crate writes its own
+; lines to standard error unfiltered.
+lez_rln.config_log = {
+  ? level: lez_rln.config_log_level,
+}

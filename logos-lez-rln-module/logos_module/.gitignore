@@ -1,0 +1,2 @@
+# The dev environment's paths (`nix build …#dev-paths`), copied here; never committed.
+/nimble.paths

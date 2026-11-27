@@ -1,0 +1,349 @@
+## lez_rln_module v1: logos-lez-rln-module's crate (liblogos_lez_rln_module 5.1.0,
+## unchanged) as a thread-confined kit module over lcn-rust-shim (plan §3.2, §3.4, §3.6,
+## §3.8; DECISIONS G539-G543). The crate's staticlib is linked into this library with its
+## scaffold (rust/provider_gen.rs) and LEZ v0.3.1's `wallet_ffi`.
+##
+## Every handler runs on the context's module thread and only queues the call on one of the
+## scaffold's lanes (shim-owned Rust threads, where the crate's handlers block); the reply
+## comes back through the kit's `lcn_kit_post` to `onReply`, on the module thread, which
+## completes the handler's future. No Nim code runs on a Rust thread.
+##
+## `_init` checks the configuration, prepares the wallet home (src/module/home.nim), and
+## starts the scaffold, whose `on_context_ready` (the crate's wallet bring-up, on its own
+## thread) `_init` awaits with a bound. `_destroy` closes the lanes and waits 200 ms at most
+## (F8.2): a handler still blocked, and the bring-up thread (no stop flag, L8), are left to
+## the process's `_exit`. Placement `hosted_dynamic`, a process of its own (plan §3.2).
+
+{.push raises: [], gcsafe.}
+
+import std/[json, tables]
+import pkg/results
+
+import ../generated/lez_rln_module_kit
+import ./module/[home, replies]
+
+export home.Settings
+
+const
+  ModuleVersion* = "0.1.0" ## [IMPL] lez_rln_module's own version
+  CrateVersion* = "5.1.0" ## liblogos_lez_rln_module's, at logos-rln-modules d9f8b3d5
+  FastWorkers = 2 ## [IMPL] the lane of `wallet_status` and `use_network`
+  GeneralWorkers = 4 ## [IMPL] the lane of every chain-facing method
+  ReadyTimeoutMs = 10_000 ## [IMPL] `on_context_ready`'s bound (F8.5)
+  ShutdownWaitMs = 200 ## [IMPL] what `_destroy` waits for the lanes (F8.2)
+
+type
+  PostCallback = proc(payload: pointer) {.cdecl, gcsafe, raises: [].}
+
+  ReplyHead {.bycopy.} = object
+    ## The scaffold's `LcnReply` (rust/provider_gen.rs); `len` bytes and a NUL follow.
+    ticket: uint64
+    status: uint32
+    len: uint32
+
+  Pending = Future[Reply].Raising([CancelledError])
+
+  LezRlnModule* = ref object
+    services: ModuleServices
+    settings: Settings
+    home: string
+    destroying: bool
+
+proc lcnKitPost(
+  poster: pointer, fn: PostCallback, payload: pointer
+) {.importc: "lcn_kit_post", cdecl.}
+
+proc lcnProviderInit(
+  modulePath, instanceId, persistencePath: cstring,
+  post, poster, callback: pointer,
+  fastWorkers, generalWorkers, readyTimeoutMs: cint,
+): cint {.importc: "lcn_provider_init", cdecl.}
+
+proc lcnProviderDispatch(
+  meth, argsJson: cstring, ticket: uint64
+): cint {.importc: "lcn_provider_dispatch", cdecl.}
+
+proc lcnProviderShutdown(waitMs: cint): cint {.importc: "lcn_provider_shutdown", cdecl.}
+
+proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
+
+var
+  pending {.threadvar.}: Table[uint64, Pending] ## the calls on the lanes, by ticket
+  nextTicket {.threadvar.}: uint64
+  logLevel {.threadvar.}: LogLevel
+
+# Logging -----------------------------------------------------------------------------
+
+proc log(level: LogLevel, msg: string) =
+  ## The module's own lines, to standard error.
+  if level < logLevel or logLevel == llNone:
+    return
+  try:
+    stderr.writeLine("lez_rln_module ", $level, ": ", msg)
+  except IOError:
+    discard
+
+# Replies -----------------------------------------------------------------------------
+
+proc onReply(payload: pointer) {.lcnModuleThread.} =
+  ## A lane's reply, posted by the scaffold. Copies it, zeroes and frees the scaffold's
+  ## block (DECISIONS G276), and completes the waiting call, if it still waits.
+  let head = cast[ptr ReplyHead](payload)
+  let n = int(head.len)
+  var text = newString(n)
+  if n > 0:
+    copyMem(
+      addr text[0], cast[pointer](cast[uint](payload) + uint(sizeof(ReplyHead))), n
+    )
+  let status =
+    case head.status
+    of 0: rsReply
+    of 1: rsUnknownMethod
+    else: rsTooLong
+  let ticket = head.ticket
+  zeroMem(payload, sizeof(ReplyHead) + n + 1)
+  cFree(payload)
+  let f = pending.getOrDefault(ticket)
+  if not f.isNil and not f.finished():
+    f.complete(Reply(status: status, text: text))
+
+func codeOf(k: FailureKind): LezRlnFailureCodeKind =
+  case k
+  of fkFailed: LezRlnFailureCodeKind.Failed
+  of fkTooLarge: LezRlnFailureCodeKind.Too_large
+  of fkStopping: LezRlnFailureCodeKind.Stopping
+  of fkInvalidCommitment: LezRlnFailureCodeKind.Invalid_commitment
+  of fkInvalidRateLimit: LezRlnFailureCodeKind.Invalid_rate_limit
+  of fkRegistryFull: LezRlnFailureCodeKind.Registry_full
+  of fkTreeFull: LezRlnFailureCodeKind.Tree_full
+  of fkInsufficientBalance: LezRlnFailureCodeKind.Insufficient_balance
+
+func lezFailure*(r: Refusal): LezRlnFailure =
+  LezRlnFailure(
+    code: LezRlnFailureCode(kind: codeOf(r.kind)),
+    detail:
+      if r.detail.len == 0:
+        Opt.none(string)
+      else:
+        Opt.some(r.detail),
+  )
+
+template respond[T](R: typedesc[T], a: Result[Answer, InvocationFailure]): untyped =
+  ## The contract's response for `a`: `{ value }`, `{ failure }`, or the invocation's own
+  ## failure (a cancelled call).
+  if a.isErr:
+    Result[R, InvocationFailure].err(a.error)
+  else:
+    let answer = a.get
+    if answer.isOk:
+      Result[R, InvocationFailure].ok(
+        R(
+          kind: typeof(default(R).kind).Map_value,
+          arm_Map_value: typeof(default(R).arm_Map_value)(value: answer.get),
+        )
+      )
+    else:
+      Result[R, InvocationFailure].ok(
+        R(
+          kind: typeof(default(R).kind).Map_failure,
+          arm_Map_failure:
+            typeof(default(R).arm_Map_failure)(failure: lezFailure(answer.error)),
+        )
+      )
+
+proc invoke(
+    m: LezRlnModule, meth: string, args: string
+): Future[Result[Answer, InvocationFailure]] {.async: (raises: []).} =
+  ## Queues `meth(args)` on its lane and waits for the reply. A cancelled call leaves the
+  ## crate's handler running; its reply is then dropped.
+  type R = Result[Answer, InvocationFailure]
+  if m.destroying:
+    return R.ok(Answer.err(refusal(fkStopping)))
+  inc nextTicket
+  let ticket = nextTicket
+  let f = Pending.init("lez_rln_module.invoke")
+  pending[ticket] = f
+  let rc = lcnProviderDispatch(meth.cstring, args.cstring, ticket)
+  if rc != 0:
+    pending.del(ticket)
+    return R.ok(
+      Answer.err(
+        refusal(
+          if rc == -1: fkStopping else: fkFailed,
+          "the scaffold refused the call (" & $rc & ")",
+        )
+      )
+    )
+  let reply =
+    try:
+      await f
+    except CancelledError:
+      pending.del(ticket)
+      return R.err(failure(ecCancelled, meth & " was cancelled"))
+  pending.del(ticket)
+  R.ok(answerOf(meth, reply))
+
+# Lifecycle ---------------------------------------------------------------------------
+
+proc initModule(
+    _: type LezRlnModule, init: ModuleInit, config: LezRlnConfiguration
+): Result[LezRlnModule, InvocationFailure] =
+  ## §3.8: the configuration, the wallet home, then the scaffold and the crate's bring-up.
+  type R = Result[LezRlnModule, InvocationFailure]
+  if init.stateDir.isNone:
+    return R.err(failure(ecModule, "lez_rln_module needs a state directory"))
+  let settings = settingsOf(config).valueOr:
+    return R.err(failure(ecInvalidParams, "lez_rln_module's configuration: " & error))
+  logLevel = settings.logLevel
+  let set = crateEnvironmentSet()
+  if set.isSome:
+    return R.err(
+      failure(
+        ecModule,
+        "lez_rln_module: the environment sets " & set.get &
+          ", which would override the configured wallet; the Module Host's allow-list " &
+          "keeps it out (L11)",
+      )
+    )
+  let stateDir = init.stateDir.get
+  let home = prepareHome(stateDir, settings).valueOr:
+    return R.err(failure(ecModule, "lez_rln_module's wallet home: " & error))
+  let rc = lcnProviderInit(
+    "",
+    "",
+    stateDir.cstring,
+    cast[pointer](lcnKitPost),
+    cast[pointer](init.services.poster),
+    cast[pointer](onReply),
+    FastWorkers,
+    GeneralWorkers,
+    ReadyTimeoutMs,
+  )
+  case rc
+  of 0:
+    discard
+  of 1:
+    return R.err(
+      failure(
+        ecModule,
+        "lez_rln_module: the crate's on_context_ready did not return within " &
+          $ReadyTimeoutMs & " ms",
+      )
+    )
+  of 2:
+    return R.err(
+      failure(
+        ecModule,
+        "lez_rln_module has already started in this process: one instance per process " &
+          "lifetime (G111)",
+      )
+    )
+  else:
+    return R.err(failure(ecModule, "lez_rln_module: the scaffold refused to start"))
+  log(
+    llInfo,
+    "started; wallet home " & home & ", sequencer " &
+      settings.sequencerUrl.get("(unset)"),
+  )
+  R.ok(LezRlnModule(services: init.services, settings: settings, home: home))
+
+proc destroyModule(m: LezRlnModule) =
+  ## §3.8: the kit has already answered the calls still outstanding NOT_READY and
+  ## cancelled their handlers (G338). The lanes close; a reply that comes later is dropped.
+  m.destroying = true
+  let left = lcnProviderShutdown(ShutdownWaitMs)
+  pending.clear()
+  log(llInfo, "destroyed; lane workers still in a handler: " & $left)
+
+# Methods -----------------------------------------------------------------------------
+
+proc get_valid_roots(
+    m: LezRlnModule, request: LezRlnGetValidRootsRequest, inv: Invocation
+): Future[Result[LezRlnGetValidRootsResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke("get_valid_roots", argsJson([%request.rln_account_id_hex]))
+  respond(LezRlnGetValidRootsResponse, a)
+
+proc get_merkle_proofs(
+    m: LezRlnModule, request: LezRlnGetMerkleProofsRequest, inv: Invocation
+): Future[Result[LezRlnGetMerkleProofsResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke(
+    "get_merkle_proofs",
+    argsJson([%request.config_account_id, %request.leaf_indices_json]),
+  )
+  respond(LezRlnGetMerkleProofsResponse, a)
+
+proc register_member(
+    m: LezRlnModule, request: LezRlnRegisterMemberRequest, inv: Invocation
+): Future[Result[LezRlnRegisterMemberResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke(
+    "register_member",
+    argsJson(
+      [
+        %request.config_account_id,
+        %request.payer_account_id,
+        %request.id_commitment_hex,
+        %request.rate_limit,
+      ]
+    ),
+  )
+  respond(LezRlnRegisterMemberResponse, a)
+
+proc get_native_balance(
+    m: LezRlnModule, request: LezRlnGetNativeBalanceRequest, inv: Invocation
+): Future[Result[LezRlnGetNativeBalanceResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke("get_native_balance", argsJson([%request.account_id]))
+  respond(LezRlnGetNativeBalanceResponse, a)
+
+proc get_membership(
+    m: LezRlnModule, request: LezRlnGetMembershipRequest, inv: Invocation
+): Future[Result[LezRlnGetMembershipResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke(
+    "get_membership", argsJson([%request.config_account_id, %request.id_commitment_hex])
+  )
+  respond(LezRlnGetMembershipResponse, a)
+
+proc get_registry_bounds(
+    m: LezRlnModule, request: LezRlnGetRegistryBoundsRequest, inv: Invocation
+): Future[Result[LezRlnGetRegistryBoundsResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke("get_registry_bounds", argsJson([%request.config_account_id]))
+  respond(LezRlnGetRegistryBoundsResponse, a)
+
+proc wallet_status(
+    m: LezRlnModule, request: LezRlnWalletStatusRequest, inv: Invocation
+): Future[Result[LezRlnWalletStatusResponse, InvocationFailure]] {.async: (raises: []).} =
+  let a = await m.invoke("wallet_status", argsJson([]))
+  respond(LezRlnWalletStatusResponse, a)
+
+proc use_network(
+    m: LezRlnModule, request: LezRlnUseNetworkRequest, inv: Invocation
+): Future[Result[LezRlnUseNetworkResponse, InvocationFailure]] {.async: (raises: []).} =
+  let a = await m.invoke("use_network", argsJson([%request.reference]))
+  respond(LezRlnUseNetworkResponse, a)
+
+proc get_fee_state(
+    m: LezRlnModule, request: LezRlnGetFeeStateRequest, inv: Invocation
+): Future[Result[LezRlnGetFeeStateResponse, InvocationFailure]] {.async: (raises: []).} =
+  let a = await m.invoke("get_fee_state", argsJson([]))
+  respond(LezRlnGetFeeStateResponse, a)
+
+proc check_registry(
+    m: LezRlnModule, request: LezRlnCheckRegistryRequest, inv: Invocation
+): Future[Result[LezRlnCheckRegistryResponse, InvocationFailure]] {.
+    async: (raises: [])
+.} =
+  let a = await m.invoke("check_registry", argsJson([%request.config_account_id]))
+  respond(LezRlnCheckRegistryResponse, a)
+
+exportLezRlnModule(LezRlnModule)
