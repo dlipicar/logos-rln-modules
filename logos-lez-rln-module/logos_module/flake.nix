@@ -1,19 +1,20 @@
-# lez_rln_module's flake (Rust SDK R7 acceptance port, stepSDK-plan §5, §6.5, §7.1 R7):
-# logos-lez-rln-module's crate (unchanged) over the stand-in `logos-rust-sdk` + `logos-sdk-rust`
-# as a Logos Core module library (zero Nim runtime, zero Nim kit); LEZ v0.3.1's `wallet_ffi`
-# and its local sequencer from nix/lez.nix; contract suite + lcn-conform + logos-module-check.
+# lez_rln_module's flake (native Rust SDK cdylib, stepSDK-plan §7.3 Offer 1):
+# logos-lez-rln-module builds directly against `logos-sdk-rust` v0.1.0 (zero Nim runtime,
+# zero Nim kit, zero C shim); LEZ v0.3.1's `wallet_ffi` and its local sequencer from
+# nix/lez.nix; contract suite + lcn-conform + logos-module-check.
 {
   description = "lez_rln_module: the LEZ RLN registry provider as a Logos Core module (Rust SDK)";
 
   inputs = {
-    logos-sdk-common.url = "github:dlipicar/logos-sdk-common/eb32c53dffb48226453629ddfbc28c9abf655368";
+    logos-sdk-common.url = "github:dlipicar/logos-sdk-common/f99f545d8ac485f69cb35db4285f9a51cb19c073";
     logos-sdk-nim = {
-      url = "github:dlipicar/logos-sdk-nim/4aa9e58a6373ea086e491ae4ef3cd916349f364c";
+      url = "github:dlipicar/logos-sdk-nim/43d30bd58f3ae9f546167b0ef36a54f9cec466e3";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-sdk-rust = {
-      url = "github:dlipicar/logos-sdk-rust";
+      url = "github:dlipicar/logos-sdk-rust/9276e8b131e59e4623629b93a503f0ec7bd24a7d";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };
     nixpkgs.follows = "logos-sdk-common/nixpkgs";
     # LEZ v0.3.1 by commit, with the rust-overlay logos-lez-rln-module's lock gives it (Rust 1.99.0).
