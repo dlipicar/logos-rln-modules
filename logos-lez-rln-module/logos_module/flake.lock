@@ -213,17 +213,17 @@
         "rust-overlay": "rust-overlay_2"
       },
       "locked": {
-        "lastModified": 1796062900,
-        "narHash": "sha256-aBdhIjp27ixQIamsZKZjuyjFi4dc6hRkW6NrAt/EQMw=",
+        "lastModified": 1796063679,
+        "narHash": "sha256-u4sNEz6xktVIsa1fozcnMVuwKgJ/8Rxz+5As1G2ALik=",
         "owner": "dlipicar",
         "repo": "logos-sdk-rust",
-        "rev": "9276e8b131e59e4623629b93a503f0ec7bd24a7d",
+        "rev": "2aee503bf96616e1951522b7d112a6b79d02af93",
         "type": "github"
       },
       "original": {
         "owner": "dlipicar",
         "repo": "logos-sdk-rust",
-        "rev": "9276e8b131e59e4623629b93a503f0ec7bd24a7d",
+        "rev": "2aee503bf96616e1951522b7d112a6b79d02af93",
         "type": "github"
       }
     },

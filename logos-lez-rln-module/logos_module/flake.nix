@@ -12,7 +12,7 @@
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-sdk-rust = {
-      url = "github:dlipicar/logos-sdk-rust/9276e8b131e59e4623629b93a503f0ec7bd24a7d";
+      url = "github:dlipicar/logos-sdk-rust/2aee503bf96616e1951522b7d112a6b79d02af93";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };

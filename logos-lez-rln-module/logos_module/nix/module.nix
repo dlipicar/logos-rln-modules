@@ -227,7 +227,7 @@ let
     set -euo pipefail
     ${logosModuleCheck} ${stubPackage}/lib/${libName} \
       --exports ${stubPackage}/lez_rln_module.${if isDarwin then "exports" else "map"} \
-      --lang rust --placement process ${floorFlag} 2>&1 | tee $out
+      --lang rust --placement process --allow-undef-prefix wallet_ffi_ ${floorFlag} 2>&1 | tee $out
   '';
 
   checks = {
