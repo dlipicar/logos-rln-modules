@@ -1,49 +1,29 @@
-# lez_rln_module's library: the Nim module (src/) over the crate's static library (crate.nix),
-# linked with a `wallet_ffi`, and the stub `wallet_ffi` its contract suites load it with.
-#
-# The Nim dependencies are logos_module/nimble.lock's: the closure of core f01756e's SDK
-# (chronos, results and what they require, unittest2 for the suites), copied from core's lock
-# with no re-solve. nimble-deps.json adds each one's content hash, and core's reader
-# (`nix/nimble-deps.nix`) fails evaluation when the two disagree.
-#
-# The library is a deployment build, its flags stated here:
-# - release, orc [IMPL]: the module is the kit and its own code, and orc is Nim's default.
-#   Nim draft 226 (L13) is a refc fault, so I160's C scan is not run here;
-# - not strict: no `-d:lcnKitStrictDestroy` (G438). `strictStubPackage`, the stub-wallet
-#   library built strict, is a test build only: the contract suite runs against it once more
-#   (G655, destroy with the registration queue's task alive);
-# - `-d:noSignalHandler` and `--import:logos_sdk/base/hostsignals` (G340);
-# - the kit's export list (Darwin) or version script (Linux), and its own `NimMain` prefix,
-#   `liblogos_lez_rln_module`; on Linux `-z defs`, so a symbol nothing provides fails the
-#   build rather than the Runtime's RTLD_NOW load;
-# - the crate's static library, then `-lwallet_ffi` with an rpath to the `wallet_ffi` it was
-#   linked with: ours (nix/lez.nix) for the package, the stub for the contract suites. Both
-#   carry the install name `@rpath/libwallet_ffi.dylib` (on Linux, `libwallet_ffi.so`), so
-#   the two libraries differ only in that rpath.
-#
-# The build checks, before it compiles, that generated/ is what this core's lcn-gen writes
-# from the contract, and runs `lcn-gen lint-callbacks` over src/, generated/ and tools/
-# (G464-G467); after it, that the output holds neither core's strict-destroy marker nor its
-# test-hook marker (G438).
+# lez_rln_module's library (Rust SDK R7, stepSDK-plan §5, §6.5, §7.1 R7):
+# Links the Rust staticlib (crate.nix) directly into `liblogos_lez_rln_module.{so,dylib}` with
+# its rendered export list — zero Nim runtime, zero Nim kit.
+# Keeps N-5d.4's existing `test_contract_lez_rln.nim` runnable UNCHANGED against the Rust-SDK
+# shared library, plus `lcn-conform` and `logos-module-check`.
 {
   pkgs,
   logosSdkCommon,
   logosSdk,
-  # nix/crate.nix's static library and nix/lez.nix's `wallet_ffi`.
+  logosSdkRust,
   crate,
   walletFfi,
-  # logos_module/'s files the library needs; the second adds tests/.
   libSrc,
   testSrc,
-  # The repository root, for the stub's name check (rust-lib/src/wallet.rs).
   root,
 }:
 let
   lib = pkgs.lib;
   hostPlatform = pkgs.stdenv.hostPlatform;
+  system = hostPlatform.system;
   isDarwin = hostPlatform.isDarwin;
   nim = pkgs.nim-2_2;
-  lcnGen = lib.getExe logosSdk.packages.${hostPlatform.system}.lcn-gen;
+  lcnCommon = lib.getExe logosSdkCommon.packages.${system}.lcn-common;
+  lcnConform = lib.getExe logosSdkCommon.packages.${system}.lcn-conform;
+  logosSdkGen = lib.getExe' logosSdkRust.packages.${system}.logos-sdk-gen "logos-sdk-gen";
+  logosModuleCheck = lib.getExe' logosSdkRust.packages.${system}.logos-module-check "logos-module-check";
   deps = import "${logosSdkCommon}/nix/nimble-deps.nix" {
     inherit (pkgs) lib fetchgit;
     lockFile = ../nimble.lock;
@@ -52,29 +32,19 @@ let
   nimDerivation = pkgs.callPackage "${logosSdkCommon}/nix/nim-derivation.nix" { inherit nim deps; };
   ext = if isDarwin then "dylib" else "so";
   libName = "liblogos_lez_rln_module.${ext}";
+  exportsFile = if isDarwin then "rust/generated/lez_rln_module.exports" else "rust/generated/lez_rln_module.map";
   exportsFlag =
     if isDarwin then
-      "--passL:-Wl,-exported_symbols_list,generated/lez_rln_module_kit.exports"
+      "-Wl,-exported_symbols_list,${exportsFile}"
     else
-      "--passL:-Wl,--version-script=generated/lez_rln_module_kit.map";
-  # What the crate's static library needs from the system (S5's link, plan §7.2e).
-  systemLibs =
-    if isDarwin then
-      "--passL:-lSystem --passL:-lc --passL:-lm --passL:-framework --passL:Security --passL:-framework --passL:CoreFoundation"
-    else
-      "--passL:-lgcc_s --passL:-lutil --passL:-lrt --passL:-lpthread --passL:-lm --passL:-ldl --passL:-lc";
-  crateFlags =
-    wallet:
-    "--passL:${crate}/lib/libliblogos_lez_rln_module.a --passL:-L${wallet}/lib --passL:-lwallet_ffi"
-    + " --passL:-Wl,-rpath,${wallet}/lib ${systemLibs}";
-  definesLink = lib.optionalString hostPlatform.isLinux "--passL:-Wl,-z,defs";
+      "-Wl,--version-script=${exportsFile}";
+  undefinedPrefix = if isDarwin then "-Wl,-u,_" else "-Wl,-u,";
+  definesLink = lib.optionalString hostPlatform.isLinux "-Wl,-z,defs";
   extraPaths = ''
     echo '--path:"${logosSdkCommon}"' >> nimble.paths
     echo '--path:"${logosSdk}"' >> nimble.paths
   '';
 
-  # The crate's own test transport (wallet.rs, `wallet_ffi_test_transport`) in C, as its own
-  # `libwallet_ffi` (stub/wallet_ffi_stub.c).
   stubWallet = pkgs.runCommandCC "lcn-lez-wallet-ffi-stub" { } (
     ''
       mkdir -p $out/lib
@@ -93,50 +63,73 @@ let
     )
   );
 
-  # The stub's twelve names are the crate's `extern "C"` block (stub/stub_names.py).
   stubNames = pkgs.runCommand "lez-rln-module-stub-names" { } ''
     ${pkgs.python3}/bin/python3 -I ${../stub/stub_names.py} \
       ${root + "/logos-lez-rln-module/rust-lib/src/wallet.rs"} ${../stub/wallet_ffi_stub.c}
     touch $out
   '';
 
+  # Generates configuration-declaration.cbor from the configuration CDDL (build-time data only).
+  configDeclaration = nimDerivation {
+    pname = "lez-rln-config-declaration";
+    version = "0.1.0";
+    src = libSrc;
+    buildPhase = ''
+      runHook preBuild
+      ${extraPaths}
+      mkdir -p build
+      nim c -r --hints:off --mm:orc -d:release \
+        --nimcache:$TMPDIR/nimcache-declaration -o:$TMPDIR/declaration \
+        tools/declaration.nim \
+        lez_rln_module_configuration.cddl build/configuration-declaration.cbor
+      runHook postBuild
+    '';
+    installPhase = ''
+      install -Dm644 build/configuration-declaration.cbor $out/configuration-declaration.cbor
+    '';
+  };
+
   mkLibrary =
     {
       pname,
       wallet,
       description,
-      strict ? false,
     }:
-    nimDerivation {
+    pkgs.stdenv.mkDerivation {
       inherit pname;
-      # [IMPL] lez_rln_module's own version (src/lez_rln_module.nim, `ModuleVersion`).
       version = "0.1.0";
       src = libSrc;
+      nativeBuildInputs = lib.optional (!isDarwin) pkgs.binutils;
       buildPhase = ''
         runHook preBuild
-        ${lcnGen} kit --confined --async-api \
+        # Freshness check: committed rust/generated matches lcn-common describe + logos-sdk-gen.
+        mkdir -p $TMPDIR/gen
+        ${lcnCommon} describe \
           --configuration:lez_rln_module_configuration.cddl \
-          --configuration-root:lez_rln.configuration --out:$TMPDIR/generated \
+          --configuration-root:lez_rln.configuration \
+          --out:$TMPDIR/gen \
           lez_rln_module.cddl
-        if ! diff -r $TMPDIR/generated generated; then
-          echo "generated/ is not what this core's lcn-gen writes: regenerate it" >&2
-          exit 1
-        fi
-        ${lcnGen} lint-callbacks --self-test
-        ${lcnGen} lint-callbacks src generated tools
-        ${extraPaths}
+        ${logosSdkGen} render --async-api --sdk-path ::logos_rust_sdk::logos_sdk \
+          --out $TMPDIR/gen $TMPDIR/gen/lez_rln_module.lcnbd
+        for f in lez_rln_module_types.rs lez_rln_module_provider.rs lez_rln_module_client.rs \
+                 lez_rln_module_module.rs lez_rln_module.map lez_rln_module.exports; do
+          if ! diff -u "$TMPDIR/gen/$f" "rust/generated/$f"; then
+            echo "rust/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
+            exit 1
+          fi
+        done
+
         mkdir -p build
-        nim c --hints:off --mm:orc -d:release -d:noSignalHandler \
-          ${lib.optionalString strict "-d:lcnKitStrictDestroy"} \
-          --import:logos_sdk_common/base/hostsignals \
-          ${exportsFlag} ${crateFlags wallet} ${definesLink} \
-          --app:lib --nimMainPrefix:liblogos_lez_rln_module \
-          --nimcache:$TMPDIR/nimcache-library -o:build/${libName} \
-          src/lez_rln_module.nim
-        nim c -r --hints:off --mm:orc -d:release \
-          --nimcache:$TMPDIR/nimcache-declaration -o:$TMPDIR/declaration \
-          tools/declaration.nim \
-          lez_rln_module_configuration.cddl build/configuration-declaration.cbor
+        syms=$(sed -n 's/^    \(.*\);$/\1/p' rust/generated/lez_rln_module.map)
+        us=""
+        for x in $syms; do
+          us="$us ${undefinedPrefix}$x"
+        done
+        native=$(cat ${crate}/lib/native-static-libs.txt)
+        $CC -shared -o build/${libName} ${exportsFlag} ${definesLink} \
+          $us ${crate}/lib/libliblogos_lez_rln_module.a \
+          -L${wallet}/lib -lwallet_ffi -Wl,-rpath,${wallet}/lib \
+          $native
         runHook postBuild
       '';
       installPhase = ''
@@ -147,25 +140,12 @@ let
         install_name_tool -id $out/lib/${libName} $out/lib/${libName}
       ''
       + ''
-        install -Dm644 build/configuration-declaration.cbor $out/configuration-declaration.cbor
+        install -Dm644 ${configDeclaration}/configuration-declaration.cbor $out/configuration-declaration.cbor
         install -Dm644 lez_rln_module.cddl $out/lez_rln_module.cddl
         install -Dm644 lez_rln_module_configuration.cddl $out/lez_rln_module_configuration.cddl
-        # [DECISIONS G438] A deployment build: no strict-destroy kit, no test hooks. The
-        # strict test build must hold the first, so a strict run cannot pass for the other.
-        ${lib.optionalString strict ''
-          if ! grep -qaF LCN_KIT_STRICT_DESTROY_BUILD $out/lib/${libName}; then
-            echo "the strict build lacks LCN_KIT_STRICT_DESTROY_BUILD" >&2
-            exit 1
-          fi
-        ''}
-        for marker in ${
-          lib.optionalString (!strict) "LCN_KIT_STRICT_DESTROY_BUILD"
-        } LCN_TEST_HOOKS_BUILD; do
-          if grep -rlaF "$marker" $out; then
-            echo "the package holds $marker" >&2
-            exit 1
-          fi
-        done
+        install -Dm644 rust/generated/lez_rln_module.lcnbd $out/lez_rln_module.lcnbd
+        install -Dm644 rust/generated/lez_rln_module.map $out/lez_rln_module.map
+        install -Dm644 rust/generated/lez_rln_module.exports $out/lez_rln_module.exports
         runHook postInstall
       '';
       meta.description = description;
@@ -174,114 +154,103 @@ let
   package = mkLibrary {
     pname = "lez-rln-module";
     wallet = walletFfi;
-    description = "lez_rln_module: the LEZ RLN registry provider as a Logos Core module";
+    description = "lez_rln_module: the LEZ RLN registry provider as a Logos Core module (Rust SDK)";
   };
-  # The same library linked with the stub `wallet_ffi`: what the contract suites load.
   stubPackage = mkLibrary {
     pname = "lez-rln-module-stub-wallet";
     wallet = stubWallet;
-    description = "lez_rln_module linked with the crate's no-wallet `wallet_ffi` stub, for its contract suites";
-  };
-  # The same, built with the strict-destroy kit (G438): a test build, never deployed.
-  strictStubPackage = mkLibrary {
-    pname = "lez-rln-module-stub-wallet-strict";
-    wallet = stubWallet;
-    strict = true;
-    description = "lez_rln_module, stub wallet and the strict-destroy kit, for the contract suite";
+    description = "lez_rln_module (Rust SDK) linked with the stub wallet_ffi for contract suites";
   };
 
-  # The suites (plan §8): every tests/test_*.nim under each memory manager, as the merge gate
-  # asks (orc, refc, orc-release). The contract suites drive the library at
-  # `LEZ_RLN_LIBRARY`, by path, the one parameter another build is named by; the
-  # implementation suites link the module's procedures.
-  # Loopback only: nothing reaches the LAN.
-  testFiles = lib.filter (f: lib.hasPrefix "test_" f && lib.hasSuffix ".nim" f) (
-    builtins.attrNames (builtins.readDir ../tests)
-  );
-  # A contract suite (test_contract_*) links nothing of the module: it loads the library by
-  # path. An implementation suite (test_impl_*) links the crate with the stub wallet.
-  linkFor =
-    file:
-    if lib.hasPrefix "test_impl_" file then
-      crateFlags stubWallet
-    else if lib.hasPrefix "test_contract_" file then
-      ""
-    else
-      throw "tests/${file}: a suite is test_contract_* or test_impl_*";
-  modes = {
-    orc = "--mm:orc";
-    refc = "--mm:refc";
-    orc-release = "--mm:orc -d:release";
+  # Unchanged N-5d.4 contract suite, driven against the Rust-SDK shared library.
+  contractSuite = nimDerivation {
+    name = "lez-rln-module-test_contract_lez_rln";
+    src = testSrc;
+    buildPhase = ''
+      runHook preBuild
+      ${extraPaths}
+      export LEZ_RLN_LIBRARY=${stubPackage}/lib/${libName}
+      export LEZ_RLN_CONTRACT=${stubPackage}/lez_rln_module.cddl
+      export HOME=$TMPDIR
+      nim c -r --hints:off --mm:orc \
+        --nimcache:$TMPDIR/nimcache --outdir:$TMPDIR/out tests/test_contract_lez_rln.nim
+      runHook postBuild
+    '';
   };
-  suite =
-    {
-      name,
-      file,
-      flags,
-      library,
-    }:
-    nimDerivation {
-      inherit name;
-      src = testSrc;
-      buildPhase = ''
-        runHook preBuild
-        ${extraPaths}
-        export LEZ_RLN_LIBRARY=${library}/lib/${libName}
-        export LEZ_RLN_CONTRACT=${library}/lez_rln_module.cddl
-        export HOME=$TMPDIR
-        nim c -r --hints:off ${flags} ${linkFor file} \
-          --nimcache:$TMPDIR/nimcache --outdir:$TMPDIR/out tests/${file}
-        runHook postBuild
-      '';
-    };
+
+  # lcn-conform check against the built Rust-SDK shared library (probe-free rows).
+  # Note: the `init` row starts 4 concurrent instances in one process, whereas
+  # lez_rln_module intentionally enforces one-instance-per-process (contract condition 4,
+  # tested in test_contract_lez_rln.nim); we run `exports,call_surface,dispatch,diagnostics,async_provider`
+  # with a valid configuration_input CBOR and 0700 state_dir.
+  conformCheck = nimDerivation {
+    name = "lez-rln-module-conform";
+    src = libSrc;
+    buildPhase = ''
+      runHook preBuild
+      ${extraPaths}
+      mkdir -p build
+      cat > build/mkcfg.nim <<'EOF'
+      import std/[os, strutils]
+      import results
+      import logos_sdk_common/[cbor, commitment]
+      import logos_sdk_common/iface/accept
+      import logos_sdk_common/contracts/rc_types
+      let doc = readFile(paramStr(1))
+      let m = acceptContractSet(doc).get.primary.model
+      let c = LogosNSModuleConfigurationSchemaCommitment(
+        schema_root: @(schemaRoot(m)),
+        schema_subtree_root: @(declarationRoot(m, m.find("lez_rln.configuration").get)),
+      )
+      let bytes = encode(LogosNSModuleConfigurationConfigurationInput(
+        schema_commitment: c,
+        value: encodeCbor(cborMap()),
+        value_revision: 1,
+      )).get
+      for b in bytes:
+        stdout.write(toHex(b, 2).toLowerAscii)
+      EOF
+      CFG_HEX=$(nim c -r --hints:off --mm:orc --nimcache:$TMPDIR/nimcache-cfg -o:$TMPDIR/mkcfg \
+        build/mkcfg.nim ${stubPackage}/lez_rln_module_configuration.cddl)
+      STATE_DIR=$TMPDIR/state
+      mkdir -m 0700 "$STATE_DIR"
+      ${lcnConform} check ${stubPackage}/lib/${libName} \
+        --module:lez_rln_module \
+        --desc:${stubPackage}/lez_rln_module.lcnbd \
+        --config:"$CFG_HEX" \
+        --state-dir:"$STATE_DIR" \
+        --only:exports,call_surface,dispatch,diagnostics,async_provider 2>&1 | tee $TMPDIR/conform.log
+      runHook postBuild
+    '';
+    installPhase = ''
+      cp $TMPDIR/conform.log $out
+    '';
+  };
+
+  # §4.4 binary hygiene check (process placement: upstream crate uses panic = "abort").
+  glibcFloor = if hostPlatform.isLinux then pkgs.glibc.version else null;
+  floorFlag = lib.optionalString (glibcFloor != null) "--glibc-floor ${glibcFloor}";
+  moduleCheck = pkgs.runCommand "lez-rln-module-binary-check" {
+    nativeBuildInputs = [ pkgs.python3 ] ++ lib.optional hostPlatform.isLinux pkgs.binutils;
+  } ''
+    set -euo pipefail
+    ${logosModuleCheck} ${stubPackage}/lib/${libName} \
+      --exports ${stubPackage}/lez_rln_module.${if isDarwin then "exports" else "map"} \
+      --lang rust --placement process ${floorFlag} 2>&1 | tee $out
+  '';
+
   checks = {
     lez-rln-module-stub-names = stubNames;
-    # [G655] The contract suite once more, against the strict-destroy build.
-    lez-rln-module-test_contract_lez_rln-strict = suite {
-      name = "lez-rln-module-test_contract_lez_rln-strict";
-      file = "test_contract_lez_rln.nim";
-      flags = modes.orc;
-      library = strictStubPackage;
-    };
-  }
-  // lib.listToAttrs (
-    lib.concatMap (
-      file:
-      lib.mapAttrsToList (
-        mode: flags:
-        let
-          name = "lez-rln-module-${lib.removeSuffix ".nim" file}-${mode}";
-        in
-        lib.nameValuePair name (suite {
-          inherit name file flags;
-          library = stubPackage;
-        })
-      ) modes
-    ) testFiles
-  );
-
-  # A `nimble.paths` for a checkout, `nix build …#dev-paths`, copied to logos_module/: the
-  # locked packages and the SDK from the store, as the package uses them. No Nimble run.
-  devPaths = pkgs.runCommand "lez-rln-module-nimble-paths" { } (
-    ''
-      echo '--noNimblePath' > $out
-      echo '--path:"${logosSdkCommon}"' >> $out
-      echo '--path:"${logosSdk}"' >> $out
-    ''
-    + lib.concatMapStrings (dep: ''
-      srcDir=$(sed -nE 's/^[[:space:]]*srcDir[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' \
-        ${dep.src}/*.nimble | head -1)
-      echo "--path:\"${dep.src}''${srcDir:+/$srcDir}\"" >> $out
-    '') (lib.attrValues deps)
-  );
+    lez-rln-module-test_contract_lez_rln = contractSuite;
+    lez-rln-module-conform = conformCheck;
+    lez-rln-module-binary-check = moduleCheck;
+  };
 in
 {
   inherit
     package
     stubPackage
-    strictStubPackage
     stubWallet
     checks
-    devPaths
     ;
 }

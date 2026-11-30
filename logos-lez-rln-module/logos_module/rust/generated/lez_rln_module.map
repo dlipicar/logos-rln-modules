@@ -1,0 +1,22 @@
+/* lez_rln_module.map: rendered by logos-sdk-gen. Do not edit. */
+{
+  global:
+    logos_lez_rln_module_MODULE_name;
+    logos_lez_rln_module_MODULE_init;
+    logos_lez_rln_module_MODULE_destroy;
+    logos_lez_rln_module_MODULE_call_surface;
+    logos_lez_rln_module_MODULE_free;
+    logos_lez_rln_module_MODULE_dispatch;
+    logos_lez_rln_module_CALL_lez_rln_Check_registry;
+    logos_lez_rln_module_CALL_lez_rln_Get_fee_state;
+    logos_lez_rln_module_CALL_lez_rln_Get_membership;
+    logos_lez_rln_module_CALL_lez_rln_Get_merkle_proofs;
+    logos_lez_rln_module_CALL_lez_rln_Get_native_balance;
+    logos_lez_rln_module_CALL_lez_rln_Get_registry_bounds;
+    logos_lez_rln_module_CALL_lez_rln_Get_valid_roots;
+    logos_lez_rln_module_CALL_lez_rln_Register_member;
+    logos_lez_rln_module_CALL_lez_rln_Use_network;
+    logos_lez_rln_module_CALL_lez_rln_Wallet_status;
+    logos_lez_rln_module_MODULE_async_api;
+  local: *;
+};

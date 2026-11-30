@@ -1,24 +1,24 @@
-# lez_rln_module's Nix outputs, per system. ../flake.nix only calls this file.
+# lez_rln_module's Nix outputs, per system (Rust SDK R7).
 {
   system,
   lez,
   logosSdkCommon,
   logosSdk,
+  logosSdkRust,
   pkgs,
-  # The repository root: the crate (logos-lez-rln-module/rust-lib) and lcn-rust-shim.
   root,
 }:
 let
   lib = pkgs.lib;
   lezBuild = import ./lez.nix { inherit lez system; };
-  crate = import ./crate.nix { inherit lezBuild root; };
+  crate = import ./crate.nix { inherit lezBuild logosSdkRust root; };
   libFiles = [
     ../config.nims
     ../nimble.lock
     ../lez_rln_module.cddl
     ../lez_rln_module_configuration.cddl
     ../generated
-    ../src
+    ../rust
     ../tools
   ];
   libSrc = lib.fileset.toSource {
@@ -34,6 +34,7 @@ let
       pkgs
       logosSdkCommon
       logosSdk
+      logosSdkRust
       crate
       libSrc
       testSrc
@@ -51,19 +52,11 @@ in
     lez-rln-crate = crate;
     wallet-ffi = lezBuild.walletFfi;
     lez-sequencer = lezBuild.sequencer;
-    dev-paths = module.devPaths;
   };
   checks =
     module.checks
     // {
-      # The crate's 64 tests run in its checkPhase.
       lez-rln-crate = crate;
-    }
-    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (
-      import ./platform-checks.nix {
-        inherit pkgs lezBuild;
-        inherit (module) package;
-      }
-    );
+    };
   inherit lezBuild;
 }
