@@ -8,7 +8,7 @@
   logosSdkCommon,
   logosSdk,
   logosSdkRust,
-  crate,
+  mkCrate,
   walletFfi,
   libSrc,
   testSrc,
@@ -32,14 +32,7 @@ let
   nimDerivation = pkgs.callPackage "${logosSdkCommon}/nix/nim-derivation.nix" { inherit nim deps; };
   ext = if isDarwin then "dylib" else "so";
   libName = "liblogos_lez_rln_module.${ext}";
-  exportsFile = if isDarwin then "rust/generated/lez_rln_module.exports" else "rust/generated/lez_rln_module.map";
-  exportsFlag =
-    if isDarwin then
-      "-Wl,-exported_symbols_list,${exportsFile}"
-    else
-      "-Wl,--version-script=${exportsFile}";
-  undefinedPrefix = if isDarwin then "-Wl,-u,_" else "-Wl,-u,";
-  definesLink = lib.optionalString hostPlatform.isLinux "-Wl,-z,defs";
+  genDir = root + "/logos-lez-rln-module/rust-lib/src/generated";
   extraPaths = ''
     echo '--path:"${logosSdkCommon}"' >> nimble.paths
     echo '--path:"${logosSdk}"' >> nimble.paths
@@ -89,52 +82,50 @@ let
     '';
   };
 
+  realCrate = mkCrate {
+    pname = "lcn-lez-rln-crate-real";
+    wallet = walletFfi;
+    doCheck = false;
+  };
+  stubCrate = mkCrate {
+    pname = "lcn-lez-rln-crate";
+    wallet = stubWallet;
+    doCheck = true;
+  };
+
   mkLibrary =
     {
       pname,
-      wallet,
+      crate,
       description,
     }:
     pkgs.stdenv.mkDerivation {
       inherit pname;
       version = "0.1.0";
       src = libSrc;
-      nativeBuildInputs = lib.optional (!isDarwin) pkgs.binutils;
       buildPhase = ''
         runHook preBuild
-        # Freshness check: committed rust/generated matches lcn-common describe + logos-sdk-gen.
+        # Freshness check: committed rust-lib/src/generated matches lcn-common describe + logos-sdk-gen.
         mkdir -p $TMPDIR/gen
         ${lcnCommon} describe \
           --configuration:lez_rln_module_configuration.cddl \
           --configuration-root:lez_rln.configuration \
           --out:$TMPDIR/gen \
           lez_rln_module.cddl
-        ${logosSdkGen} render --async-api --sdk-path ::logos_rust_sdk::logos_sdk \
+        ${logosSdkGen} render --async-api \
           --out $TMPDIR/gen $TMPDIR/gen/lez_rln_module.lcnbd
         for f in lez_rln_module_types.rs lez_rln_module_provider.rs lez_rln_module_client.rs \
                  lez_rln_module_module.rs lez_rln_module.map lez_rln_module.exports; do
-          if ! diff -u "$TMPDIR/gen/$f" "rust/generated/$f"; then
-            echo "rust/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
+          if ! diff -u "$TMPDIR/gen/$f" "${genDir}/$f"; then
+            echo "rust-lib/src/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
             exit 1
           fi
         done
-
-        mkdir -p build
-        syms=$(sed -n 's/^    \(.*\);$/\1/p' rust/generated/lez_rln_module.map)
-        us=""
-        for x in $syms; do
-          us="$us ${undefinedPrefix}$x"
-        done
-        native=$(cat ${crate}/lib/native-static-libs.txt)
-        $CC -shared -o build/${libName} ${exportsFlag} ${definesLink} \
-          $us ${crate}/lib/libliblogos_lez_rln_module.a \
-          -L${wallet}/lib -lwallet_ffi -Wl,-rpath,${wallet}/lib \
-          $native
         runHook postBuild
       '';
       installPhase = ''
         runHook preInstall
-        install -Dm755 build/${libName} $out/lib/${libName}
+        install -Dm755 ${crate}/lib/${libName} $out/lib/${libName}
       ''
       + lib.optionalString isDarwin ''
         install_name_tool -id $out/lib/${libName} $out/lib/${libName}
@@ -143,9 +134,9 @@ let
         install -Dm644 ${configDeclaration}/configuration-declaration.cbor $out/configuration-declaration.cbor
         install -Dm644 lez_rln_module.cddl $out/lez_rln_module.cddl
         install -Dm644 lez_rln_module_configuration.cddl $out/lez_rln_module_configuration.cddl
-        install -Dm644 rust/generated/lez_rln_module.lcnbd $out/lez_rln_module.lcnbd
-        install -Dm644 rust/generated/lez_rln_module.map $out/lez_rln_module.map
-        install -Dm644 rust/generated/lez_rln_module.exports $out/lez_rln_module.exports
+        install -Dm644 ${genDir}/lez_rln_module.lcnbd $out/lez_rln_module.lcnbd
+        install -Dm644 ${genDir}/lez_rln_module.map $out/lez_rln_module.map
+        install -Dm644 ${genDir}/lez_rln_module.exports $out/lez_rln_module.exports
         runHook postInstall
       '';
       meta.description = description;
@@ -153,13 +144,13 @@ let
 
   package = mkLibrary {
     pname = "lez-rln-module";
-    wallet = walletFfi;
-    description = "lez_rln_module: the LEZ RLN registry provider as a Logos Core module (Rust SDK)";
+    crate = realCrate;
+    description = "lez_rln_module: the LEZ RLN registry provider as a native Logos Core Rust SDK cdylib";
   };
   stubPackage = mkLibrary {
     pname = "lez-rln-module-stub-wallet";
-    wallet = stubWallet;
-    description = "lez_rln_module (Rust SDK) linked with the stub wallet_ffi for contract suites";
+    crate = stubCrate;
+    description = "lez_rln_module (native Rust SDK cdylib) linked with the stub wallet_ffi for contract suites";
   };
 
   # Unchanged N-5d.4 contract suite, driven against the Rust-SDK shared library.
@@ -250,6 +241,7 @@ in
   inherit
     package
     stubPackage
+    stubCrate
     stubWallet
     checks
     ;

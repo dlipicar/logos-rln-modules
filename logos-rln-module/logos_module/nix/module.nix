@@ -11,6 +11,7 @@
   crate,
   libSrc,
   testSrc,
+  root,
 }:
 let
   lib = pkgs.lib;
@@ -30,16 +31,9 @@ let
   nimDerivation = pkgs.callPackage "${logosSdkCommon}/nix/nim-derivation.nix" { inherit nim deps; };
   sourceRoot = "source/logos-rln-module/logos_module";
   lezContract = "../../logos-lez-rln-module/logos_module/lez_rln_module.cddl";
+  genDir = "../rust-lib/src/generated";
   ext = if isDarwin then "dylib" else "so";
   libName = "liblogos_rln_module.${ext}";
-  exportsFile = if isDarwin then "rust/generated/rln_module.exports" else "rust/generated/rln_module.map";
-  exportsFlag =
-    if isDarwin then
-      "-Wl,-exported_symbols_list,${exportsFile}"
-    else
-      "-Wl,--version-script=${exportsFile}";
-  undefinedPrefix = if isDarwin then "-Wl,-u,_" else "-Wl,-u,";
-  definesLink = lib.optionalString hostPlatform.isLinux "-Wl,-z,defs";
   extraPaths = ''
     echo '--path:"${logosSdkCommon}"' >> nimble.paths
     echo '--path:"${logosSdk}"' >> nimble.paths
@@ -70,44 +64,33 @@ let
     version = "0.1.0";
     src = libSrc;
     inherit sourceRoot;
-    nativeBuildInputs = lib.optional (!isDarwin) pkgs.binutils;
     buildPhase = ''
       runHook preBuild
-      # Freshness check: committed rust/generated matches lcn-common describe + logos-sdk-gen.
+      # Freshness check: committed rust-lib/src/generated matches lcn-common describe + logos-sdk-gen.
       mkdir -p $TMPDIR/gen
       ${lcnCommon} describe \
         --configuration:rln_module_configuration.cddl \
         --configuration-root:rln.configuration \
         --out:$TMPDIR/gen \
         rln_module.cddl
-      ${logosSdkGen} render --async-api --sdk-path ::logos_rust_sdk::logos_sdk \
+      ${logosSdkGen} render --async-api \
         --out $TMPDIR/gen $TMPDIR/gen/rln_module.lcnbd
       for f in rln_module_types.rs rln_module_provider.rs rln_module_client.rs \
                rln_module_module.rs rln_module.map rln_module.exports; do
-        if ! diff -u "$TMPDIR/gen/$f" "rust/generated/$f"; then
-          echo "rust/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
+        if ! diff -u "$TMPDIR/gen/$f" "${genDir}/$f"; then
+          echo "rust-lib/src/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
           exit 1
         fi
       done
-      if ! diff -u ${lezContract} rust/generated/lez_rln_module.cddl; then
-        echo "rust/generated/lez_rln_module.cddl is out of date" >&2
+      if ! diff -u ${lezContract} ${genDir}/lez_rln_module.cddl; then
+        echo "rust-lib/src/generated/lez_rln_module.cddl is out of date" >&2
         exit 1
       fi
-
-      mkdir -p build
-      syms=$(sed -n 's/^    \(.*\);$/\1/p' rust/generated/rln_module.map)
-      us=""
-      for x in $syms; do
-        us="$us ${undefinedPrefix}$x"
-      done
-      native=$(cat ${crate}/lib/native-static-libs.txt)
-      $CC -shared -o build/${libName} ${exportsFlag} ${definesLink} \
-        $us ${crate}/lib/libliblogos_rln_module.a $native
       runHook postBuild
     '';
     installPhase = ''
       runHook preInstall
-      install -Dm755 build/${libName} $out/lib/${libName}
+      install -Dm755 ${crate}/lib/${libName} $out/lib/${libName}
     ''
     + lib.optionalString isDarwin ''
       install_name_tool -id $out/lib/${libName} $out/lib/${libName}
@@ -116,12 +99,12 @@ let
       install -Dm644 ${configDeclaration}/configuration-declaration.cbor $out/configuration-declaration.cbor
       install -Dm644 rln_module.cddl $out/rln_module.cddl
       install -Dm644 rln_module_configuration.cddl $out/rln_module_configuration.cddl
-      install -Dm644 rust/generated/rln_module.lcnbd $out/rln_module.lcnbd
-      install -Dm644 rust/generated/rln_module.map $out/rln_module.map
-      install -Dm644 rust/generated/rln_module.exports $out/rln_module.exports
+      install -Dm644 ${genDir}/rln_module.lcnbd $out/rln_module.lcnbd
+      install -Dm644 ${genDir}/rln_module.map $out/rln_module.map
+      install -Dm644 ${genDir}/rln_module.exports $out/rln_module.exports
       runHook postInstall
     '';
-    meta.description = "rln_module: RLN membership management as a Logos Core module (Rust SDK)";
+    meta.description = "rln_module: RLN membership management as a native Logos Core Rust SDK cdylib";
   };
 
   # Unchanged N-5d.4 contract suite, driven against the Rust-SDK shared library.

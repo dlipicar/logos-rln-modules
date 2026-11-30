@@ -1,23 +1,25 @@
-// lez_rln_module's Rust SDK adapter (stepSDK-plan §5, §6.5, §7.1 R7; DECISIONS G605).
+// lez_rln_module's native Logos Core Rust SDK integration (stepSDK-plan §7.3 Offer 1).
 //
-// Copied by Nix to `rust-lib/generated/provider_gen.rs`, the path the unchanged upstream crate's
-// `src/lib.rs` includes inside `mod generated`. Exports `logos_lez_rln_module_MODULE_*` and
-// `logos_lez_rln_module_CALL_*` (including `_MODULE_async_api`) directly via `logos-sdk-rust`
-// with zero Nim runtime and zero Nim kit.
+// Exports `logos_lez_rln_module_MODULE_*` and `logos_lez_rln_module_CALL_*` (including
+// `_MODULE_async_api`) directly from this `cdylib` crate via `::logos_sdk`, with zero
+// stand-in `logos-rust-sdk` crate, zero LIDL trait, and zero Nim kit.
 
-#[path = "lez_rln_module_types.rs"]
+#[allow(unsafe_code, warnings)]
+#[path = "generated/lez_rln_module_types.rs"]
 mod lez_rln_module_types;
-#[path = "lez_rln_module_provider.rs"]
+#[allow(unsafe_code, warnings)]
+#[path = "generated/lez_rln_module_provider.rs"]
 mod lez_rln_module_provider;
-#[path = "lez_rln_module_module.rs"]
+#[allow(unsafe_code, warnings)]
+#[path = "generated/lez_rln_module_module.rs"]
 mod lez_rln_module_module;
 
 /// Bridges exported C ABI symbols (including `_MODULE_async_api`) to `logos-sdk`'s confined runtime.
-type Hooks = ::logos_rust_sdk::logos_sdk::async_provider::ConfinedHooks<
+type Hooks = ::logos_sdk::async_provider::ConfinedHooks<
     lez_rln_module_provider::ConfinedRuntime<LezRlnAdapter>,
 >;
 
-use ::logos_rust_sdk::logos_sdk as sdk;
+use ::logos_sdk as sdk;
 use lez_rln_module_provider::ConfinedProvider;
 use lez_rln_module_types::configuration::lez_rln::{ConfigLogLevel, Configuration};
 use lez_rln_module_types::lez_rln as t;
@@ -28,7 +30,6 @@ use sdk::lanes::{DestroyPolicy, FullQueuePolicy, LaneConfig, LanePool, LaneSubmi
 use sdk::typed::BoundedText;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::ffi::c_int;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -37,13 +38,10 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, Once};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-/// This module's own name, from the LIDL contract.
-pub const LOGOS_MODULE_NAME: &str = "liblogos_lez_rln_module";
 
 const FAST_WORKERS: usize = 2;
 const GENERAL_WORKERS: usize = 4;
@@ -51,66 +49,7 @@ const LANE_QUEUE_BOUND: usize = 64;
 const READY_TIMEOUT_MS: u64 = 10_000;
 const SHUTDOWN_WAIT_MS: u64 = 200;
 
-// -- context (kept for unchanged upstream crate) ----------------------------------------------
-
-#[derive(Debug, Clone, Default)]
-pub struct RustModuleContext {
-    pub module_path: String,
-    pub instance_id: String,
-    pub instance_persistence_path: String,
-}
-
-static CONTEXT: Mutex<Option<RustModuleContext>> = Mutex::new(None);
-
-pub fn context() -> Option<RustModuleContext> {
-    CONTEXT.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-// -- LIDL trait & install hook (unchanged upstream crate surface) -----------------------------
-
-pub trait LiblogosLezRlnModule: Send + Sync + 'static {
-    fn on_context_ready(&self, _ctx: &RustModuleContext) {}
-
-    fn about_to_unload(&self) -> logos_rust_sdk::Shutdown {
-        logos_rust_sdk::Shutdown::Synchronous
-    }
-
-    fn get_valid_roots(&self, rln_account_id_hex: String) -> String;
-    fn get_merkle_proofs(&self, config_account_id: String, leaf_indices_json: String) -> String;
-    fn register_member(
-        &self,
-        config_account_id: String,
-        payer_account_id: String,
-        id_commitment_hex: String,
-        rate_limit: i64,
-    ) -> String;
-    fn get_native_balance(&self, account_id: String) -> String;
-    fn get_membership(&self, config_account_id: String, id_commitment_hex: String) -> String;
-    fn get_registry_bounds(&self, config_account_id: String) -> String;
-    fn wallet_status(&self) -> String;
-    fn use_network(&self, reference: String) -> String;
-    fn get_fee_state(&self) -> String;
-    fn check_registry(&self, config_account_id: String) -> String;
-}
-
-type DispatchFn = fn(&str, &[serde_json::Value]) -> Option<serde_json::Value>;
-type ReadyFn = fn(&RustModuleContext);
-type UnloadFn = fn() -> c_int;
-
-#[derive(Clone, Copy)]
-struct Registered {
-    dispatch: DispatchFn,
-    ready: ReadyFn,
-    unload: UnloadFn,
-}
-
-static REGISTERED: Mutex<Option<Registered>> = Mutex::new(None);
-static INSTANCE: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>> = Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
-
-fn instance() -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-    INSTANCE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
-}
 
 // -- call census (DECISIONS G656) -------------------------------------------------------------
 
@@ -124,155 +63,6 @@ fn tally(point: &str, key: &str) {
 fn census_json() -> String {
     let c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     serde_json::to_string(&*c).unwrap_or_else(|_| "{}".into())
-}
-
-const KNOWN: [&str; 12] = [
-    "name",
-    "version",
-    "get_valid_roots",
-    "get_merkle_proofs",
-    "register_member",
-    "get_native_balance",
-    "get_membership",
-    "get_registry_bounds",
-    "wallet_status",
-    "use_network",
-    "get_fee_state",
-    "check_registry",
-];
-
-fn tstr_reply(s: String) -> serde_json::Value {
-    serde_json::Value::from(s)
-}
-
-macro_rules! arity {
-    ($args:ident, $n:expr) => {
-        if $args.len() != $n {
-            return Some(logos_rust_sdk::args::invalid_args(LOGOS_MODULE_NAME, $n, $args.len()));
-        }
-    };
-}
-
-macro_rules! arg {
-    (tstr, $args:ident, $i:expr) => {
-        match logos_rust_sdk::args::as_string($args, $i) {
-            Ok(v) => v,
-            Err(e) => return Some(logos_rust_sdk::args::dispatch_failed(LOGOS_MODULE_NAME, &e)),
-        }
-    };
-    (int, $args:ident, $i:expr) => {
-        match logos_rust_sdk::args::as_i64($args, $i) {
-            Ok(v) => v,
-            Err(e) => return Some(logos_rust_sdk::args::dispatch_failed(LOGOS_MODULE_NAME, &e)),
-        }
-    };
-}
-
-pub fn install<T: LiblogosLezRlnModule + Default>() {
-    fn dispatch_impl<T: LiblogosLezRlnModule + Default>(
-        method: &str,
-        args: &[serde_json::Value],
-    ) -> Option<serde_json::Value> {
-        let inst = instance()?;
-        let imp: &T = inst.downcast_ref::<T>()?;
-        tally("entered", if KNOWN.contains(&method) { method } else { "?" });
-        match method {
-            "name" => {
-                arity!(args, 0);
-                Some(tstr_reply(LOGOS_MODULE_NAME.to_string()))
-            }
-            "version" => {
-                arity!(args, 0);
-                Some(tstr_reply("5.1.0".to_string()))
-            }
-            "get_valid_roots" => {
-                arity!(args, 1);
-                Some(tstr_reply(imp.get_valid_roots(arg!(tstr, args, 0))))
-            }
-            "get_merkle_proofs" => {
-                arity!(args, 2);
-                Some(tstr_reply(imp.get_merkle_proofs(arg!(tstr, args, 0), arg!(tstr, args, 1))))
-            }
-            "register_member" => {
-                arity!(args, 4);
-                Some(tstr_reply(imp.register_member(
-                    arg!(tstr, args, 0),
-                    arg!(tstr, args, 1),
-                    arg!(tstr, args, 2),
-                    arg!(int, args, 3),
-                )))
-            }
-            "get_native_balance" => {
-                arity!(args, 1);
-                Some(tstr_reply(imp.get_native_balance(arg!(tstr, args, 0))))
-            }
-            "get_membership" => {
-                arity!(args, 2);
-                Some(tstr_reply(imp.get_membership(arg!(tstr, args, 0), arg!(tstr, args, 1))))
-            }
-            "get_registry_bounds" => {
-                arity!(args, 1);
-                Some(tstr_reply(imp.get_registry_bounds(arg!(tstr, args, 0))))
-            }
-            "wallet_status" => {
-                arity!(args, 0);
-                Some(tstr_reply(imp.wallet_status()))
-            }
-            "use_network" => {
-                arity!(args, 1);
-                Some(tstr_reply(imp.use_network(arg!(tstr, args, 0))))
-            }
-            "get_fee_state" => {
-                arity!(args, 0);
-                Some(tstr_reply(imp.get_fee_state()))
-            }
-            "check_registry" => {
-                arity!(args, 1);
-                Some(tstr_reply(imp.check_registry(arg!(tstr, args, 0))))
-            }
-            _ => None,
-        }
-    }
-    fn ready_impl<T: LiblogosLezRlnModule + Default>(ctx: &RustModuleContext) {
-        if let Some(inst) = instance() {
-            if let Some(imp) = inst.downcast_ref::<T>() {
-                imp.on_context_ready(ctx);
-            }
-        }
-    }
-    fn unload_impl<T: LiblogosLezRlnModule + Default>() -> c_int {
-        match instance()
-            .as_ref()
-            .and_then(|i| i.downcast_ref::<T>())
-            .map(|imp| imp.about_to_unload())
-        {
-            Some(logos_rust_sdk::Shutdown::Asynchronous) => 1,
-            _ => 0,
-        }
-    }
-    {
-        let mut inst = INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
-        if inst.is_none() {
-            *inst = Some(Arc::new(T::default()));
-        }
-    }
-    *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Registered {
-        dispatch: dispatch_impl::<T>,
-        ready: ready_impl::<T>,
-        unload: unload_impl::<T>,
-    });
-}
-
-mod __logos_install_hook {
-    extern "Rust" {
-        pub(super) fn logos_module_install();
-    }
-}
-
-fn ensure_installed() -> Option<Registered> {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| unsafe { __logos_install_hook::logos_module_install() });
-    *REGISTERED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // -- logging & configuration / wallet home (L11, L15, G542) -----------------------------------
@@ -482,14 +272,18 @@ fn tighten_tree(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-extern "C" {
-    fn umask(mask: u32) -> u32;
-}
-
-fn prepare_home(state_dir: &str, s: &Settings) -> Result<String, String> {
+#[allow(unsafe_code)]
+fn set_private_umask() {
+    extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
     unsafe {
         umask(0o077);
     }
+}
+
+fn prepare_home(state_dir: &str, s: &Settings) -> Result<String, String> {
+    set_private_umask();
     let home = Path::new(state_dir).join("wallet-home");
     if !home.exists() {
         fs::create_dir(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
@@ -1132,7 +926,7 @@ impl PayerQueue {
     async fn dispatch_on_lane(
         self: &Rc<Self>,
         meth: &'static str,
-        args: Vec<serde_json::Value>,
+        work: Box<dyn FnOnce() -> String + Send + 'static>,
         origin: &'static str,
     ) -> Result<Option<serde_json::Value>, Refusal> {
         if self.destroying.get() || self.state.borrow().stopping {
@@ -1149,7 +943,8 @@ impl PayerQueue {
             &|| false,
             None,
             Box::new(move || {
-                let out = ensure_installed().and_then(|r| (r.dispatch)(meth, &args));
+                tally("entered", meth);
+                let out = Some(serde_json::Value::from(work()));
                 slot_run.send(Ok(out));
             }),
             Box::new(move |f| {
@@ -1238,7 +1033,9 @@ impl PayerQueue {
                 let landed = match self
                     .dispatch_on_lane(
                         "get_membership",
-                        vec![serde_json::Value::from(call.config), serde_json::Value::from(call.commitment)],
+                        Box::new(move || {
+                            crate::LogosLezRlnModuleImpl.get_membership(call.config, call.commitment)
+                        }),
                         "queue_read",
                     )
                     .await
@@ -1303,12 +1100,14 @@ impl PayerQueue {
                 let raw_res = self
                     .dispatch_on_lane(
                         "register_member",
-                        vec![
-                            serde_json::Value::from(call.config),
-                            serde_json::Value::from(call.payer),
-                            serde_json::Value::from(call.commitment),
-                            serde_json::Value::from(call.rate_limit),
-                        ],
+                        Box::new(move || {
+                            crate::LogosLezRlnModuleImpl.register_member(
+                                call.config,
+                                call.payer,
+                                call.commitment,
+                                call.rate_limit,
+                            )
+                        }),
                         "queue_send",
                     )
                     .await;
@@ -1613,7 +1412,7 @@ impl LezRlnAdapter {
     fn invoke_lane(
         self: &Rc<Self>,
         meth: &'static str,
-        args: Vec<serde_json::Value>,
+        work: Box<dyn FnOnce() -> String + Send + 'static>,
         fast: bool,
         inv: Invocation,
     ) -> Pin<Box<dyn Future<Output = Result<Answer, Failure>> + 'static>> {
@@ -1642,7 +1441,8 @@ impl LezRlnAdapter {
             None,
             Box::new(move || {
                 inv_run.clear_cancel_hook();
-                let raw = ensure_installed().and_then(|r| (r.dispatch)(meth, &args));
+                tally("entered", meth);
+                let raw = Some(serde_json::Value::from(work()));
                 slot_run.send(Ok(answer_of(meth, raw)));
             }),
             Box::new(move |f| {
@@ -1721,15 +1521,8 @@ impl ConfinedProvider for LezRlnAdapter {
             ));
         }
 
-        let ctx = RustModuleContext {
-            module_path: String::new(),
-            instance_id: String::new(),
-            instance_persistence_path: state_dir,
-        };
-        *CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
-
         // Fast lane (wallet_status, use_network) never touches the chain -> DestroyPolicy::Join.
-        // General lane (chain reads/writes inside the unchanged upstream crate) cannot stop on
+        // General lane (chain reads/writes inside the crate) cannot stop on
         // a silent sequencer -> DestroyPolicy::Detach (process placement).
         let fast_lane = init.services.add_lane(LaneConfig {
             name: "fast".into(),
@@ -1747,12 +1540,11 @@ impl ConfinedProvider for LezRlnAdapter {
         });
 
         let (tx, rx) = mpsc::channel::<()>();
+        let ready_dir = state_dir;
         std::thread::Builder::new()
             .name("lcn-ready".into())
             .spawn(move || {
-                if let Some(r) = ensure_installed() {
-                    (r.ready)(&ctx);
-                }
+                crate::LogosLezRlnModuleImpl.on_context_ready(&ready_dir);
                 let _ = tx.send(());
             })
             .map_err(|e| Failure::module(format!("lez_rln_module: failed to spawn ready thread: {e}")))?;
@@ -1787,9 +1579,6 @@ impl ConfinedProvider for LezRlnAdapter {
     fn destroy(&self) {
         self.destroying.set(true);
         self.registrations.stop();
-        if let Some(r) = ensure_installed() {
-            let _ = (r.unload)();
-        }
         self.fast_lane.close_and_join();
         self.general_lane.close_and_join();
         let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_WAIT_MS);
@@ -1809,9 +1598,10 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::GetValidRootsRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::GetValidRootsResponse, Failure>> + 'static>> {
+        let acct = request.rln_account_id_hex.0.into_string();
         let fut = self.invoke_lane(
             "get_valid_roots",
-            vec![serde_json::Value::from(request.rln_account_id_hex.0.as_str())],
+            Box::new(move || crate::LogosLezRlnModuleImpl.get_valid_roots(acct)),
             false,
             inv,
         );
@@ -1826,12 +1616,11 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::GetMerkleProofsRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::GetMerkleProofsResponse, Failure>> + 'static>> {
+        let cfg = request.config_account_id.0.into_string();
+        let leaves = request.leaf_indices_json.into_string();
         let fut = self.invoke_lane(
             "get_merkle_proofs",
-            vec![
-                serde_json::Value::from(request.config_account_id.0.as_str()),
-                serde_json::Value::from(request.leaf_indices_json.as_str()),
-            ],
+            Box::new(move || crate::LogosLezRlnModuleImpl.get_merkle_proofs(cfg, leaves)),
             false,
             inv,
         );
@@ -1876,9 +1665,10 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::GetNativeBalanceRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::GetNativeBalanceResponse, Failure>> + 'static>> {
+        let acct = request.account_id.0.into_string();
         let fut = self.invoke_lane(
             "get_native_balance",
-            vec![serde_json::Value::from(request.account_id.0.as_str())],
+            Box::new(move || crate::LogosLezRlnModuleImpl.get_native_balance(acct)),
             false,
             inv,
         );
@@ -1893,12 +1683,11 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::GetMembershipRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::GetMembershipResponse, Failure>> + 'static>> {
+        let cfg = request.config_account_id.0.into_string();
+        let comm = request.id_commitment_hex.into_string();
         let fut = self.invoke_lane(
             "get_membership",
-            vec![
-                serde_json::Value::from(request.config_account_id.0.as_str()),
-                serde_json::Value::from(request.id_commitment_hex.as_str()),
-            ],
+            Box::new(move || crate::LogosLezRlnModuleImpl.get_membership(cfg, comm)),
             false,
             inv,
         );
@@ -1913,9 +1702,10 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::GetRegistryBoundsRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::GetRegistryBoundsResponse, Failure>> + 'static>> {
+        let cfg = request.config_account_id.0.into_string();
         let fut = self.invoke_lane(
             "get_registry_bounds",
-            vec![serde_json::Value::from(request.config_account_id.0.as_str())],
+            Box::new(move || crate::LogosLezRlnModuleImpl.get_registry_bounds(cfg)),
             false,
             inv,
         );
@@ -1930,7 +1720,12 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         _request: t::WalletStatusRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::WalletStatusResponse, Failure>> + 'static>> {
-        let fut = self.invoke_lane("wallet_status", vec![], true, inv);
+        let fut = self.invoke_lane(
+            "wallet_status",
+            Box::new(|| crate::LogosLezRlnModuleImpl.wallet_status()),
+            true,
+            inv,
+        );
         Box::pin(async move {
             let ans = fut.await?;
             map_resp!(ans, WalletStatusResponse, WalletStatusResponse_MapValue, WalletStatusResponse_MapFailure, 1, 8192)
@@ -1942,9 +1737,10 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::UseNetworkRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::UseNetworkResponse, Failure>> + 'static>> {
+        let reference = request.reference.into_string();
         let fut = self.invoke_lane(
             "use_network",
-            vec![serde_json::Value::from(request.reference.as_str())],
+            Box::new(move || crate::LogosLezRlnModuleImpl.use_network(reference)),
             true,
             inv,
         );
@@ -1959,7 +1755,12 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         _request: t::GetFeeStateRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::GetFeeStateResponse, Failure>> + 'static>> {
-        let fut = self.invoke_lane("get_fee_state", vec![], false, inv);
+        let fut = self.invoke_lane(
+            "get_fee_state",
+            Box::new(|| crate::LogosLezRlnModuleImpl.get_fee_state()),
+            false,
+            inv,
+        );
         Box::pin(async move {
             let ans = fut.await?;
             map_resp!(ans, GetFeeStateResponse, GetFeeStateResponse_MapValue, GetFeeStateResponse_MapFailure, 1, 16384)
@@ -1971,9 +1772,10 @@ impl ConfinedProvider for LezRlnAdapter {
         inv: Invocation,
         request: t::CheckRegistryRequest,
     ) -> Pin<Box<dyn Future<Output = Result<t::CheckRegistryResponse, Failure>> + 'static>> {
+        let cfg = request.config_account_id.0.into_string();
         let fut = self.invoke_lane(
             "check_registry",
-            vec![serde_json::Value::from(request.config_account_id.0.as_str())],
+            Box::new(move || crate::LogosLezRlnModuleImpl.check_registry(cfg)),
             false,
             inv,
         );

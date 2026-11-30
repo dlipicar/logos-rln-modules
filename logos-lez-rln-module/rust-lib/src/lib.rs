@@ -45,16 +45,7 @@ use rln_core::{bytes_to_hex, RlnRegisterPlan};
 #[cfg(test)]
 mod testnet_tests;
 
-mod generated {
-    #![allow(warnings)]
-    #![allow(clippy::all)]
-    #![allow(unsafe_code)]
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/generated/provider_gen.rs"
-    ));
-}
-pub(crate) use generated::*;
+mod logos_module;
 
 /// Lock a mutex, recovering the guard from a poisoned lock (a panicked
 /// handler must not wedge every later one).
@@ -89,61 +80,6 @@ fn reg_in_flight<R>(f: impl FnOnce(&mut RegInFlightMap) -> R) -> R {
     f(&mut map)
 }
 
-
-/// The unit-test binary links no logos-protocol archive, yet the SDK's client
-/// path references the `lp_*` symbols by name. Define the ones that path can
-/// reach as a "no client" transport — `lp_client_create` answers NULL, so
-/// every call fails cleanly with the SDK's own error and nothing below the
-/// ABI is ever exercised. The real symbols come from the protocol archive at
-/// the final plugin link.
-#[cfg(test)]
-mod lp_test_transport {
-    // `#[no_mangle]` definitions are what the crate-wide `deny(unsafe_code)`
-    // exists to flag; these five exist only to give the test binary a link
-    // target, and never run past returning "no client".
-    #![allow(unsafe_code)]
-    use std::ffi::{c_char, c_int, c_void};
-
-    #[no_mangle]
-    pub extern "C" fn lp_client_create(
-        _target_module: *const c_char,
-        _origin_module: *const c_char,
-        _target_transport_json: *const c_char,
-        _capability_transport_json: *const c_char,
-    ) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    #[no_mangle]
-    pub extern "C" fn lp_client_destroy(_client: *mut c_void) {}
-
-    #[no_mangle]
-    pub extern "C" fn lp_invoke(
-        _client: *mut c_void,
-        _method: *const c_char,
-        _args_json: *const c_char,
-        _timeout_ms: c_int,
-        _out_result_json: *mut *mut c_char,
-        _out_error_json: *mut *mut c_char,
-    ) -> c_int {
-        -3
-    }
-
-    #[no_mangle]
-    pub extern "C" fn lp_invoke_async(
-        _client: *mut c_void,
-        _method: *const c_char,
-        _args_json: *const c_char,
-        _timeout_ms: c_int,
-        _cb: Option<extern "C" fn(c_int, *const c_char, *mut c_void)>,
-        _user_data: *mut c_void,
-    ) -> c_int {
-        -3
-    }
-
-    #[no_mangle]
-    pub extern "C" fn lp_string_free(_s: *mut c_char) {}
-}
 
 // ------------------------------------------------------------------- helpers
 
@@ -861,14 +797,14 @@ fn get_merkle_proofs_impl(config_account_id: &str, leaf_indices_json: &str) -> S
 // -------------------------------------------------------------------- module
 
 #[derive(Default)]
-struct LogosLezRlnModuleImpl;
+pub(crate) struct LogosLezRlnModuleImpl;
 
-impl LiblogosLezRlnModule for LogosLezRlnModuleImpl {
+impl LogosLezRlnModuleImpl {
     /// Live NATIVE balance, of `account_id` or of this module's own payer when
     /// empty. A caller asks this to decide whether a registration can be paid
     /// for, which is why "" on error must never be read as zero — an
     /// unreachable sequencer is not an empty account.
-    fn get_native_balance(&self, account_id: String) -> String {
+    pub(crate) fn get_native_balance(&self, account_id: String) -> String {
         let Some((account, balance)) = wallet::native_balance(&account_id) else {
             return String::new();
         };
@@ -884,39 +820,38 @@ impl LiblogosLezRlnModule for LogosLezRlnModuleImpl {
     /// Whether the wallet this module owns is usable. Never fails — a
     /// consumer polls it to tell "still coming up" from "broken", because
     /// every chain-facing method answers "" in both cases.
-    fn wallet_status(&self) -> String {
+    pub(crate) fn wallet_status(&self) -> String {
         wallet::status_json()
     }
 
     /// Bind the wallet to the network a consumer's registry id names, or say
     /// whether it already is. Never touches the chain.
-    fn use_network(&self, reference: String) -> String {
+    pub(crate) fn use_network(&self, reference: String) -> String {
         wallet::use_network(&reference)
     }
 
     /// The head fee market of the wallet's sequencer, so a caller can size
     /// what a registration's fee will hold back. Needs the network, not the
     /// wallet: it answers during bring-up.
-    fn get_fee_state(&self) -> String {
+    pub(crate) fn get_fee_state(&self) -> String {
         fee_state::get_fee_state()
     }
 
-    fn on_context_ready(&self, ctx: &RustModuleContext) {
-        // Bring-up runs on its own thread: this hook fires on the host's Qt
-        // main thread, and opening a wallet calibrates sequencers and then
-        // syncs the chain — work the loop must not be holding.
-        wallet::spawn_bring_up(&ctx.instance_persistence_path);
+    pub(crate) fn on_context_ready(&self, persistence_path: &str) {
+        // Bring-up runs on its own thread: opening a wallet calibrates
+        // sequencers and then syncs the chain — work the loop must not be holding.
+        wallet::spawn_bring_up(persistence_path);
     }
 
-    fn get_valid_roots(&self, rln_account_id_hex: String) -> String {
+    pub(crate) fn get_valid_roots(&self, rln_account_id_hex: String) -> String {
         get_valid_roots_impl(&rln_account_id_hex)
     }
 
-    fn get_merkle_proofs(&self, config_account_id: String, leaf_indices_json: String) -> String {
+    pub(crate) fn get_merkle_proofs(&self, config_account_id: String, leaf_indices_json: String) -> String {
         get_merkle_proofs_impl(&config_account_id, &leaf_indices_json)
     }
 
-    fn register_member(
+    pub(crate) fn register_member(
         &self,
         config_account_id: String,
         payer_account_id: String,
@@ -1031,7 +966,7 @@ impl LiblogosLezRlnModule for LogosLezRlnModuleImpl {
         reply
     }
 
-    fn get_membership(&self, config_account_id: String, id_commitment_hex: String) -> String {
+    pub(crate) fn get_membership(&self, config_account_id: String, id_commitment_hex: String) -> String {
         let Some(id_commitment) = hex_to_bytes32(&id_commitment_hex) else {
             eprintln!("get_membership: invalid id_commitment hex");
             return String::new();
@@ -1100,7 +1035,7 @@ impl LiblogosLezRlnModule for LogosLezRlnModuleImpl {
         .to_string()
     }
 
-    fn check_registry(&self, config_account_id: String) -> String {
+    pub(crate) fn check_registry(&self, config_account_id: String) -> String {
         let mut out = match config_context(&config_account_id) {
             Ok(ctx) => serde_json::json!({
                 "status": "ok",
@@ -1117,7 +1052,7 @@ impl LiblogosLezRlnModule for LogosLezRlnModuleImpl {
         out.to_string()
     }
 
-    fn get_registry_bounds(&self, config_account_id: String) -> String {
+    pub(crate) fn get_registry_bounds(&self, config_account_id: String) -> String {
         let Some(ctx) = resolve_config_context(&config_account_id, "get_registry_bounds") else {
             return String::new();
         };
@@ -1142,14 +1077,6 @@ impl LiblogosLezRlnModule for LogosLezRlnModuleImpl {
         })
         .to_string()
     }
-}
-
-// The one `no_mangle` the scaffold contract requires of author code: the
-// generated `__logos_install_hook` resolves this symbol by linkage.
-#[allow(unsafe_code)]
-#[no_mangle]
-pub extern "Rust" fn logos_module_install() {
-    install::<LogosLezRlnModuleImpl>();
 }
 
 #[cfg(test)]

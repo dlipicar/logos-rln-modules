@@ -1,6 +1,6 @@
-# logos-rln-module's crate (liblogos_rln_module 0.12.0, rust-lib/ unchanged) as a static
-# library exporting `logos_rln_module_MODULE_*` and `logos_rln_module_CALL_*` directly
-# through `logos-sdk-rust` (stepSDK-plan §5, §6.5, §7.1 R7; DECISIONS G605).
+# logos-rln-module's crate (rln_module 0.12.0) built directly as a native `cdylib`
+# exporting `logos_rln_module_MODULE_*` and `logos_rln_module_CALL_*` over `logos-sdk`
+# (stepSDK-plan §7.3 Offer 1).
 {
   lez,
   logosSdkRust,
@@ -18,21 +18,25 @@ let
     cargo = toolchain;
     rustc = toolchain;
   };
+  ext = if pkgs.stdenv.hostPlatform.isDarwin then "dylib" else "so";
+  libName = "liblogos_rln_module.${ext}";
+  # Strip rustc's auto-generated cdylib export list (`*/list`) so the canonical
+  # `.map`/`.exports` passed by `build.rs` is the sole version script (prevents
+  # transitive `#[no_mangle]` symbols like `rln`'s `ffi_*` from leaking).
+  cdylibLinker = pkgs.writeShellScript "logos-cdylib-cc" ''
+    args=()
+    for a in "$@"; do
+      case "$a" in
+        -Wl,--version-script=*/list|-Wl,-exported_symbols_list,*/list) ;;
+        *) args+=("$a") ;;
+      esac
+    done
+    exec ${pkgs.stdenv.cc}/bin/cc "''${args[@]}"
+  '';
   crateDir = "logos-rln-module/rust-lib";
   src = pkgs.runCommand "lcn-rln-crate-src" { } ''
     mkdir -p $out/logos-rln-module
     cp -r ${root + "/logos-rln-module/rust-lib"} $out/${crateDir}
-    chmod -R u+w $out
-    cp ${../rust/Cargo.lock} $out/${crateDir}/Cargo.lock
-    mkdir -p $out/${crateDir}/generated
-    cp ${../rust/provider_gen.rs} $out/${crateDir}/generated/provider_gen.rs
-    cp ${../rust/generated/rln_module_types.rs} $out/${crateDir}/generated/rln_module_types.rs
-    cp ${../rust/generated/rln_module_provider.rs} $out/${crateDir}/generated/rln_module_provider.rs
-    cp ${../rust/generated/rln_module_module.rs} $out/${crateDir}/generated/rln_module_module.rs
-    cp ${../rust/generated/lez_rln_module_types.rs} $out/${crateDir}/generated/lez_rln_module_types.rs
-    cp ${../rust/generated/lez_rln_module_client.rs} $out/${crateDir}/generated/lez_rln_module_client.rs
-    cp ${../rust/generated/lez_rln_module.cddl} $out/${crateDir}/generated/lez_rln_module.cddl
-    cp -r ${root + "/lcn-rust-shim"} $out/logos-rln-module/logos-rust-sdk-src
     cp -r ${logosSdkRust} $out/logos-rln-module/logos-sdk-rust
     chmod -R u+w $out
   '';
@@ -43,7 +47,7 @@ rustPlatform.buildRustPackage {
   inherit src;
   cargoRoot = crateDir;
   buildAndTestSubdir = crateDir;
-  cargoLock.lockFile = ../rust/Cargo.lock;
+  cargoLock.lockFile = root + "/logos-rln-module/rust-lib/Cargo.lock";
   cargoBuildFlags = [ "--lib" ];
   nativeBuildInputs = with pkgs; [
     pkg-config
@@ -54,22 +58,17 @@ rustPlatform.buildRustPackage {
     clang
   ];
   dontUseCmakeConfigure = true;
+  RUSTFLAGS = "-C linker=${cdylibLinker}";
   checkType = "debug";
   doCheck = true;
   preCheck = ''
     export HOME=$(mktemp -d)
   '';
-  postBuild = ''
-    cargo rustc --manifest-path ${crateDir}/Cargo.toml --lib --release --offline --locked \
-      -- --print native-static-libs 2>&1 \
-      | sed -n 's/.*native-static-libs: //p' | tail -1 > native-static-libs.txt
-  '';
   installPhase = ''
     runHook preInstall
     mkdir -p $out/lib
-    find . -path '*/release/libliblogos_rln_module.a' -exec cp {} $out/lib/ \;
-    test -f $out/lib/libliblogos_rln_module.a
-    cp native-static-libs.txt $out/lib/native-static-libs.txt
+    find . -path '*/release/${libName}' -exec cp {} $out/lib/${libName} \;
+    test -f $out/lib/${libName}
     runHook postInstall
   '';
 }

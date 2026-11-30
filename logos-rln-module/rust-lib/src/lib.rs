@@ -67,16 +67,8 @@ mod views;
 mod wallet_home;
 mod worker;
 
-mod generated {
-    #![allow(warnings)]
-    #![allow(clippy::all)]
-    #![allow(unsafe_code)]
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/generated/provider_gen.rs"
-    ));
-}
-pub(crate) use generated::*;
+mod logos_module;
+pub(crate) use logos_module::emit_membership_state_changed;
 
 // `MembershipState` is lifecycle's enum, NOT the generated record of the same
 // name (the scaffold materializes the .lidl `type` blocks): a single-name
@@ -1605,7 +1597,7 @@ impl Default for StoreCell {
 }
 
 #[derive(Default)]
-struct LogosRlnModuleImpl {
+pub(crate) struct LogosRlnModuleImpl {
     // Interior-mutable: concurrency:"multi" dispatch shares the impl as
     // Arc<Self> and every handler takes &self. Handlers clone the Arc<Store>
     // out under a short read lock — never hold the cell lock across work.
@@ -1650,13 +1642,10 @@ impl LogosRlnModuleImpl {
     }
 }
 
-impl LiblogosRlnModule for LogosRlnModuleImpl {
-    fn on_context_ready(&self, ctx: &RustModuleContext) {
+impl LogosRlnModuleImpl {
+    pub(crate) fn on_context_ready(&self, persistence_path: &str) {
         panic_hook::install_once();
-        // The lp client to the sibling RLN module must be created on this
-        // (the host's main Qt) thread — see provider.rs.
-        provider::init_client();
-        if ctx.instance_persistence_path.is_empty() {
+        if persistence_path.is_empty() {
             // No cwd fallback: a keystore in an unknown directory is worse
             // than a hard error at the first keystore op (see README).
             eprintln!(
@@ -1673,7 +1662,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
                     .to_string(),
             );
         } else {
-            self.open_store(std::path::PathBuf::from(&ctx.instance_persistence_path));
+            self.open_store(std::path::PathBuf::from(persistence_path));
             // Resume confirmation polling for records that were pending at
             // the last shutdown.
             if let StoreCell::Ready(store) = &*self.store.read().unwrap() {
@@ -1685,7 +1674,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         }
     }
 
-    fn unlock_keystore(&self, mut password: String) -> String {
+    pub(crate) fn unlock_keystore(&self, mut password: String) -> String {
         let result = self
             .store()
             .and_then(|s| s.unlock(&password))
@@ -1694,26 +1683,27 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         reply(result)
     }
 
-    fn lock_keystore(&self) -> String {
+    pub(crate) fn lock_keystore(&self) -> String {
         reply(self.store().map(|s| {
             s.lock();
             serde_json::json!({ "locked": true })
         }))
     }
 
-    fn provision_wallet_home(&self, options_json: String) -> String {
+    #[allow(dead_code)]
+    pub(crate) fn provision_wallet_home(&self, options_json: String) -> String {
         reply(wallet_home::provision_impl(&options_json))
     }
 
-    fn unlock_keystore_auto(&self) -> String {
+    pub(crate) fn unlock_keystore_auto(&self) -> String {
         reply(keychain::auto_unlock_impl())
     }
 
-    fn remember_keystore_password(&self) -> String {
+    pub(crate) fn remember_keystore_password(&self) -> String {
         reply(keychain::remember_impl())
     }
 
-    fn register_membership(
+    pub(crate) fn register_membership(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1722,7 +1712,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         reply(register_impl(self.store(), &registry_id, &rln_identifier_hex, &options_json))
     }
 
-    fn get_membership_state(
+    pub(crate) fn get_membership_state(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1730,11 +1720,11 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         reply(get_membership_state_impl(self.store(), &registry_id, &rln_identifier_hex))
     }
 
-    fn get_memberships(&self, registry_id: String) -> String {
+    pub(crate) fn get_memberships(&self, registry_id: String) -> String {
         reply(get_memberships_impl(self.store(), &registry_id))
     }
 
-    fn select_membership(
+    pub(crate) fn select_membership(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1748,7 +1738,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         ))
     }
 
-    fn get_merkle_proof(&self, registry_id: String, leaf_index: i64) -> String {
+    pub(crate) fn get_merkle_proof(&self, registry_id: String, leaf_index: i64) -> String {
         reply((|| {
             let registry = parse_registry(&registry_id)?;
             let prov = provider_of(&registry)?;
@@ -1759,7 +1749,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         })())
     }
 
-    fn get_valid_roots(&self, registry_id: String) -> String {
+    pub(crate) fn get_valid_roots(&self, registry_id: String) -> String {
         reply((|| {
             let registry = parse_registry(&registry_id)?;
             let prov = provider_of(&registry)?;
@@ -1768,7 +1758,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         })())
     }
 
-    fn generate_proof(
+    pub(crate) fn generate_proof(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1784,7 +1774,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         ))
     }
 
-    fn validate_proof(
+    pub(crate) fn validate_proof(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1801,7 +1791,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         ))
     }
 
-    fn get_epoch_quota(
+    pub(crate) fn get_epoch_quota(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1815,7 +1805,7 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         ))
     }
 
-    fn get_registry_parameters(
+    pub(crate) fn get_registry_parameters(
         &self,
         registry_id: String,
         rln_identifier_hex: String,
@@ -1823,21 +1813,13 @@ impl LiblogosRlnModule for LogosRlnModuleImpl {
         reply_result(get_registry_parameters_impl(&registry_id, &rln_identifier_hex))
     }
 
-    fn start(&self, config_json: String) -> Result<serde_json::Value, String> {
+    pub(crate) fn start(&self, config_json: String) -> Result<serde_json::Value, String> {
         reply_result(start_impl(&config_json))
     }
 
-    fn stop(&self) -> Result<serde_json::Value, String> {
+    pub(crate) fn stop(&self) -> Result<serde_json::Value, String> {
         reply_result(stop_impl())
     }
-}
-
-// The one `no_mangle` the scaffold contract requires of author code: the
-// generated `__logos_install_hook` resolves this symbol by linkage.
-#[allow(unsafe_code)]
-#[no_mangle]
-pub extern "Rust" fn logos_module_install() {
-    install::<LogosRlnModuleImpl>();
 }
 
 #[cfg(test)]

@@ -32,14 +32,12 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use logos_rust_sdk::{LogosError, LogosModuleSDK, PluginProxy};
-
-use crate::liblogos_lez_rln_module::LiblogosLezRlnModuleClient;
 use crate::lifecycle::MembershipState;
+use crate::logos_module::{call_lez_async, LezOp};
 use crate::registry_id::CanonicalRegistryId;
 use crate::{lock, ApiError, ErrorKind};
 
-const TARGET_MODULE: &str = "liblogos_lez_rln_module";
+const TARGET_MODULE: &str = "lez_rln_module";
 /// The sibling's reads run up to 60s against the wallet; add hop margin.
 const READ_TIMEOUT: Duration = Duration::from_secs(70);
 /// The sibling's register_member submits with a 180s tx timeout.
@@ -52,51 +50,24 @@ const FEE_STATE_TIMEOUT: Duration = Duration::from_secs(30);
 /// wait against a callback that never fires.
 const REPLY_MARGIN: Duration = Duration::from_secs(10);
 
-// ------------------------------------------------------------ shared clients
-
-static LEZ_CLIENT: Mutex<Option<Arc<LiblogosLezRlnModuleClient>>> = Mutex::new(None);
-static GIFTER_CLIENT: Mutex<Option<Arc<PluginProxy>>> = Mutex::new(None);
-
-/// Warm the process-lifetime clients. Called from `on_context_ready` on the
-/// host's main Qt thread so the one-time construction happens at load rather
-/// than inside the first dispatch; safe to re-call.
-pub(crate) fn init_client() {
-    let _ = lez_client();
-    let _ = gifter_client();
-}
-
-/// The shared typed client to the sibling, created on first use. The lock is
-/// released before the caller makes any SDK call.
-fn lez_client() -> Arc<LiblogosLezRlnModuleClient> {
-    let mut slot = lock(&LEZ_CLIENT);
-    Arc::clone(slot.get_or_insert_with(|| Arc::new(LiblogosLezRlnModuleClient::new())))
-}
-
-/// A client whose construction failed (the SDK answers every call with
-/// "Failed to create protocol client") is dropped so the next call retries.
-fn forget_lez_client() {
-    *lock(&LEZ_CLIENT) = None;
-}
-
-/// Run one bounded async call from a worker and wait for its reply. `start`
-/// receives the completion callback to hand to the SDK's `*_async_with_timeout`
-/// twin. A transport failure, a dispatch refusal, or a silent callback all
-/// collapse to the sibling's provider_failure (logged), so callers just `?`.
-fn await_reply<T: Send + 'static>(
+/// Run one bounded async call against `lez_rln_module` over the Logos SDK route
+/// and wait for its reply.
+fn await_reply(
     method: &str,
     timeout: Duration,
-    start: impl FnOnce(Box<dyn FnOnce(Result<T, LogosError>) + Send + 'static>),
-) -> Result<T, ApiError> {
-    let (tx, rx) = mpsc::channel::<Result<T, LogosError>>();
-    start(Box::new(move |result| {
-        let _ = tx.send(result);
-    }));
+    op: LezOp,
+) -> Result<String, ApiError> {
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    call_lez_async(
+        op,
+        timeout,
+        Box::new(move |result| {
+            let _ = tx.send(result);
+        }),
+    );
     match rx.recv_timeout(timeout + REPLY_MARGIN) {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => {
-            if is_no_client(&e) {
-                forget_lez_client();
-            }
             eprintln!("membership provider: {method}: {e}");
             Err(provider_failure(method))
         }
@@ -107,12 +78,8 @@ fn await_reply<T: Send + 'static>(
     }
 }
 
-fn is_no_client(e: &LogosError) -> bool {
-    matches!(e, LogosError::Other(msg) if msg.starts_with("Failed to create protocol client"))
-}
-
-/// One read of the sibling: its QString reply, where an empty reply is the
-/// sibling's own ""-means-error convention and so a provider_failure.
+/// One read of the sibling: an empty reply is the sibling's own ""-means-error
+/// convention and so a provider_failure.
 fn read_reply(method: &str, reply: Result<String, ApiError>) -> Result<String, ApiError> {
     let value = reply?;
     if value.is_empty() {
@@ -123,7 +90,7 @@ fn read_reply(method: &str, reply: Result<String, ApiError>) -> Result<String, A
 
 /// The SDK's completion as the `RegisterCallback`'s `Result`, with the
 /// target's "" folded to provider_failure like every other reply.
-fn fold_reply(method: &str, result: Result<String, LogosError>) -> Result<String, ApiError> {
+fn fold_reply(method: &str, result: Result<String, String>) -> Result<String, ApiError> {
     match result {
         Ok(value) if !value.is_empty() => Ok(value),
         Ok(_) => Err(provider_failure(method)),
@@ -134,18 +101,14 @@ fn fold_reply(method: &str, result: Result<String, LogosError>) -> Result<String
     }
 }
 
-/// Fire-and-record dispatch, keeping the contract the raw ABI had: a
-/// submission the SDK cannot even dispatch (no client, unencodable
-/// arguments) is a SYNCHRONOUS `Err` here — the SDK reports that case from
-/// the callback before `*_async_with_timeout` returns — so the record's owner
-/// marks it failed once and surfaces the error; a reply that lands later
-/// reaches `on_done` from the module's event loop after the dispatching
-/// handler has returned. One mutex orders the two, so a completion racing the
-/// return is delivered exactly once either way.
+/// Fire-and-record dispatch over the Logos SDK route: a submission that fails
+/// immediately (no active route) surfaces as a synchronous `Err`; a reply that
+/// lands later reaches `on_done` once from the module's confined executor.
 fn dispatch_recorded(
     method: &'static str,
     on_done: RegisterCallback,
-    start: impl FnOnce(Box<dyn FnOnce(Result<String, LogosError>) + Send + 'static>),
+    timeout: Duration,
+    op: LezOp,
 ) -> Result<(), ApiError> {
     struct Pending {
         dispatched: bool,
@@ -158,19 +121,23 @@ fn dispatch_recorded(
         sync_result: None,
     }));
     let cb_state = Arc::clone(&state);
-    start(Box::new(move |result| {
-        let outcome = fold_reply(method, result);
-        let mut st = lock(&cb_state);
-        if !st.dispatched {
-            st.sync_result = Some(outcome);
-            return;
-        }
-        let cb = st.on_done.take();
-        drop(st);
-        if let Some(cb) = cb {
-            cb(outcome);
-        }
-    }));
+    call_lez_async(
+        op,
+        timeout,
+        Box::new(move |result| {
+            let outcome = fold_reply(method, result);
+            let mut st = lock(&cb_state);
+            if !st.dispatched {
+                st.sync_result = Some(outcome);
+                return;
+            }
+            let cb = st.on_done.take();
+            drop(st);
+            if let Some(cb) = cb {
+                cb(outcome);
+            }
+        }),
+    );
     let mut st = lock(&state);
     st.dispatched = true;
     match st.sync_result.take() {
@@ -264,10 +231,11 @@ pub(crate) fn ensure_network(registry: &CanonicalRegistryId) -> Result<(), ApiEr
     if let Some(known) = lock(&NETWORK_GATE).get(&registry.reference) {
         return known.clone().map_err(|d| network_refused(registry, &d));
     }
-    let client = lez_client();
-    let raw = await_reply("use_network", READ_TIMEOUT, |done| {
-        client.use_network_async_with_timeout(&registry.reference, READ_TIMEOUT, done)
-    })?;
+    let raw = await_reply(
+        "use_network",
+        READ_TIMEOUT,
+        LezOp::UseNetwork { reference: registry.reference.clone() },
+    )?;
     let answer = interpret_use_network(&raw);
     remember(&mut lock(&NETWORK_GATE), &registry.reference, &answer);
     match answer {
@@ -325,43 +293,16 @@ pub(crate) fn select_networks(tracked: &[String]) {
 
 // ------------------------------------------------------------ gifter delegate
 
-/// The delegated-registration executor (RLN Membership Allocation Protocol):
-/// the co-located gifter client module. NOT declared in metadata.json
-/// dependencies — deployments without a gifter module must still load, so it
-/// is reached through an untyped `PluginProxy` rather than a generated client.
-const GIFTER_MODULE: &str = "rln_gifter_module";
-/// The gifter request budget: client-side payload production by the vector's
-/// provider module (≤120s — keycard capture with a slow tap sets the bar)
-/// plus the dial and the server-side on-chain register (≤205s), with
-/// dispatch margin.
-const GIFTER_REQUEST_TIMEOUT: Duration = Duration::from_secs(340);
-
-fn gifter_client() -> Arc<PluginProxy> {
-    let mut slot = lock(&GIFTER_CLIENT);
-    Arc::clone(slot.get_or_insert_with(|| Arc::new(LogosModuleSDK::new().plugin(GIFTER_MODULE))))
-}
-
-/// Fire the gifter module's `request` with the module-generated commitment and
-/// record the reply (fire-and-record). The gifter client produces the auth
-/// payload via the selected vector's provider module
-/// — bound to that commitment — then dials the gifter server, which verifies
-/// through its configured vector and funds the on-chain register.
+/// Delegated registration (`rln_gifter_module`) is not ported to Logos Core;
+/// per `rln_module.cddl`, delegated requests return a provider failure.
 pub(crate) fn gifter_request_async(
-    args_json: &str,
-    on_done: RegisterCallback,
+    _args_json: &str,
+    _on_done: RegisterCallback,
 ) -> Result<(), ApiError> {
-    let client = gifter_client();
-    let args = serde_json::json!([args_json]);
-    dispatch_recorded("request", on_done, |done| {
-        client.call_json_async_with_timeout("request", &args, GIFTER_REQUEST_TIMEOUT, move |result| {
-            // The gifter answers a QString like the sibling does; anything
-            // else is its failure value.
-            done(result.map(|v| match v {
-                serde_json::Value::String(s) => s,
-                _ => String::new(),
-            }))
-        })
-    })
+    Err(ApiError::new(
+        ErrorKind::ProviderFailure,
+        "rln_gifter_module is not available on logos-sdk-rust",
+    ))
 }
 
 // ----------------------------------------------------------- provider trait
@@ -609,17 +550,16 @@ impl RegistryProvider for LezRlnProvider {
         id_commitment_hex: &str,
     ) -> Result<ProviderMembership, ApiError> {
         ensure_network(registry)?;
-        let client = lez_client();
         let raw = read_reply(
             "get_membership",
-            await_reply("get_membership", READ_TIMEOUT, |done| {
-                client.get_membership_async_with_timeout(
-                    &registry.account,
-                    id_commitment_hex,
-                    READ_TIMEOUT,
-                    done,
-                )
-            }),
+            await_reply(
+                "get_membership",
+                READ_TIMEOUT,
+                LezOp::GetMembership {
+                    config_account_id: registry.account.clone(),
+                    id_commitment_hex: id_commitment_hex.to_owned(),
+                },
+            ),
         )
         .map_err(|e| explained(self, registry, e))?;
         parse_membership_reply(&raw)
@@ -671,18 +611,17 @@ impl RegistryProvider for LezRlnProvider {
         // After argument validation, so a malformed call is still the
         // caller's error whatever the network.
         ensure_network(registry)?;
-        let client = lez_client();
-        dispatch_recorded("register_member", on_done, |done| {
-            client.register_member_async_with_timeout(
-                &registry.account,
-                // "" = the provider's own payer.
-                "",
-                id_commitment_hex,
+        dispatch_recorded(
+            "register_member",
+            on_done,
+            REGISTER_TIMEOUT,
+            LezOp::RegisterMember {
+                config_account_id: registry.account.clone(),
+                payer_account_id: String::new(),
+                id_commitment_hex: id_commitment_hex.to_owned(),
                 rate_limit,
-                REGISTER_TIMEOUT,
-                done,
-            )
-        })
+            },
+        )
     }
 
     fn get_merkle_proof(
@@ -691,18 +630,17 @@ impl RegistryProvider for LezRlnProvider {
         leaf_index: u64,
     ) -> Result<serde_json::Value, ApiError> {
         ensure_network(registry)?;
-        let client = lez_client();
         let indices = format!("[{leaf_index}]");
         let raw = read_reply(
             "get_merkle_proofs",
-            await_reply("get_merkle_proofs", READ_TIMEOUT, |done| {
-                client.get_merkle_proofs_async_with_timeout(
-                    &registry.account,
-                    &indices,
-                    READ_TIMEOUT,
-                    done,
-                )
-            }),
+            await_reply(
+                "get_merkle_proofs",
+                READ_TIMEOUT,
+                LezOp::GetMerkleProofs {
+                    config_account_id: registry.account.clone(),
+                    leaf_indices_json: indices,
+                },
+            ),
         )
         .map_err(|e| explained(self, registry, e))?;
         let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
@@ -724,12 +662,13 @@ impl RegistryProvider for LezRlnProvider {
         registry: &CanonicalRegistryId,
     ) -> Result<Vec<String>, ApiError> {
         ensure_network(registry)?;
-        let client = lez_client();
         let raw = read_reply(
             "get_valid_roots",
-            await_reply("get_valid_roots", READ_TIMEOUT, |done| {
-                client.get_valid_roots_async_with_timeout(&registry.account, READ_TIMEOUT, done)
-            }),
+            await_reply(
+                "get_valid_roots",
+                READ_TIMEOUT,
+                LezOp::GetValidRoots { rln_account_id_hex: registry.account.clone() },
+            ),
         )
         .map_err(|e| explained(self, registry, e))?;
         let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
@@ -743,12 +682,13 @@ impl RegistryProvider for LezRlnProvider {
         registry: &CanonicalRegistryId,
     ) -> Result<serde_json::Value, ApiError> {
         ensure_network(registry)?;
-        let client = lez_client();
         let raw = read_reply(
             "get_registry_bounds",
-            await_reply("get_registry_bounds", READ_TIMEOUT, |done| {
-                client.get_registry_bounds_async_with_timeout(&registry.account, READ_TIMEOUT, done)
-            }),
+            await_reply(
+                "get_registry_bounds",
+                READ_TIMEOUT,
+                LezOp::GetRegistryBounds { config_account_id: registry.account.clone() },
+            ),
         )
         .map_err(|e| explained(self, registry, e))?;
         serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
@@ -757,12 +697,9 @@ impl RegistryProvider for LezRlnProvider {
     }
 
     fn wallet_status(&self) -> Result<serde_json::Value, ApiError> {
-        let client = lez_client();
         let raw = read_reply(
             "wallet_status",
-            await_reply("wallet_status", READ_TIMEOUT, |done| {
-                client.wallet_status_async_with_timeout(READ_TIMEOUT, done)
-            }),
+            await_reply("wallet_status", READ_TIMEOUT, LezOp::WalletStatus),
         )?;
         serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
             ApiError::new(ErrorKind::ProviderFailure, &format!("wallet_status parse: {e}"))
@@ -770,15 +707,16 @@ impl RegistryProvider for LezRlnProvider {
     }
 
     fn payer_balance(&self) -> Result<u128, ApiError> {
-        let client = lez_client();
         // "" selects that module's own payer. This module is
         // registry-agnostic and holds no account ids, so it could not name
         // one even if it wanted to.
         let raw = read_reply(
             "get_native_balance",
-            await_reply("get_native_balance", READ_TIMEOUT, |done| {
-                client.get_native_balance_async_with_timeout("", READ_TIMEOUT, done)
-            }),
+            await_reply(
+                "get_native_balance",
+                READ_TIMEOUT,
+                LezOp::GetNativeBalance { account_id: String::new() },
+            ),
         )?;
         let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
             ApiError::new(ErrorKind::ProviderFailure, &format!("balance reply parse: {e}"))
@@ -796,12 +734,9 @@ impl RegistryProvider for LezRlnProvider {
     }
 
     fn fee_state(&self) -> Result<serde_json::Value, ApiError> {
-        let client = lez_client();
         let raw = read_reply(
             "get_fee_state",
-            await_reply("get_fee_state", FEE_STATE_TIMEOUT, |done| {
-                client.get_fee_state_async_with_timeout(FEE_STATE_TIMEOUT, done)
-            }),
+            await_reply("get_fee_state", FEE_STATE_TIMEOUT, LezOp::GetFeeState),
         )?;
         serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
             ApiError::new(ErrorKind::ProviderFailure, &format!("fee state parse: {e}"))
@@ -810,74 +745,18 @@ impl RegistryProvider for LezRlnProvider {
 
     fn check_registry(&self, registry: &CanonicalRegistryId) -> Result<serde_json::Value, ApiError> {
         ensure_network(registry)?;
-        let client = lez_client();
         let raw = read_reply(
             "check_registry",
-            await_reply("check_registry", READ_TIMEOUT, |done| {
-                client.check_registry_async_with_timeout(&registry.account, READ_TIMEOUT, done)
-            }),
+            await_reply(
+                "check_registry",
+                READ_TIMEOUT,
+                LezOp::CheckRegistry { config_account_id: registry.account.clone() },
+            ),
         )?;
         serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
             ApiError::new(ErrorKind::ProviderFailure, &format!("check_registry parse: {e}"))
         })
     }
-}
-
-// ------------------------------------------------------- test-time transport
-
-/// The unit-test binary links no logos-protocol archive, yet the SDK's client
-/// path references the `lp_*` symbols by name. Define the ones that path can
-/// reach as a "no client" transport — `lp_client_create` answers NULL, so
-/// every call fails cleanly with the SDK's own error and nothing below the
-/// ABI is ever exercised. The real symbols come from the protocol archive at
-/// the final plugin link.
-#[cfg(test)]
-mod lp_test_transport {
-    // `#[no_mangle]` definitions are what the crate-wide `deny(unsafe_code)`
-    // exists to flag; these five exist only to give the test binary a link
-    // target, and never run past returning "no client".
-    #![allow(unsafe_code)]
-    use std::ffi::{c_char, c_int, c_void};
-
-    #[no_mangle]
-    pub extern "C" fn lp_client_create(
-        _target_module: *const c_char,
-        _origin_module: *const c_char,
-        _target_transport_json: *const c_char,
-        _capability_transport_json: *const c_char,
-    ) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    #[no_mangle]
-    pub extern "C" fn lp_client_destroy(_client: *mut c_void) {}
-
-    #[no_mangle]
-    pub extern "C" fn lp_invoke(
-        _client: *mut c_void,
-        _method: *const c_char,
-        _args_json: *const c_char,
-        _timeout_ms: c_int,
-        _out_result_json: *mut *mut c_char,
-        _out_error_json: *mut *mut c_char,
-    ) -> c_int {
-        -3
-    }
-
-    #[no_mangle]
-    pub extern "C" fn lp_invoke_async(
-        _client: *mut c_void,
-        _method: *const c_char,
-        _args_json: *const c_char,
-        _timeout_ms: c_int,
-        _cb: Option<extern "C" fn(c_int, *const c_char, *mut c_void)>,
-        _user_data: *mut c_void,
-    ) -> c_int {
-        -3
-    }
-
-    #[no_mangle]
-    pub extern "C" fn lp_string_free(_s: *mut c_char) {}
 }
 
 #[cfg(test)]

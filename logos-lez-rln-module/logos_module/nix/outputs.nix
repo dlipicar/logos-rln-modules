@@ -11,14 +11,13 @@
 let
   lib = pkgs.lib;
   lezBuild = import ./lez.nix { inherit lez system; };
-  crate = import ./crate.nix { inherit lezBuild logosSdkRust root; };
+  mkCrate = import ./crate.nix { inherit lezBuild logosSdkRust root; };
   libFiles = [
     ../config.nims
     ../nimble.lock
     ../lez_rln_module.cddl
     ../lez_rln_module_configuration.cddl
     ../generated
-    ../rust
     ../tools
   ];
   libSrc = lib.fileset.toSource {
@@ -35,7 +34,7 @@ let
       logosSdkCommon
       logosSdk
       logosSdkRust
-      crate
+      mkCrate
       libSrc
       testSrc
       root
@@ -49,14 +48,14 @@ in
     default = module.package;
     lez-rln-module-stub-wallet = module.stubPackage;
     wallet-ffi-stub = module.stubWallet;
-    lez-rln-crate = crate;
+    lez-rln-crate = module.stubCrate;
     wallet-ffi = lezBuild.walletFfi;
     lez-sequencer = lezBuild.sequencer;
   };
   checks =
     module.checks
     // {
-      lez-rln-crate = crate;
+      lez-rln-crate = module.stubCrate;
     };
   inherit lezBuild;
 }

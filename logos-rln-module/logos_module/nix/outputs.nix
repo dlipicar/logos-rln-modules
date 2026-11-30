@@ -17,9 +17,9 @@ let
     ../rln_module.cddl
     ../rln_module_configuration.cddl
     ../generated
-    ../rust
     ../tools
     (root + "/logos-lez-rln-module/logos_module/lez_rln_module.cddl")
+    (root + "/logos-rln-module/rust-lib/src/generated")
   ];
   libSrc = lib.fileset.toSource {
     inherit root;
@@ -38,6 +38,7 @@ let
       crate
       libSrc
       testSrc
+      root
       ;
   };
 in

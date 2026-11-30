@@ -4,7 +4,7 @@
 #![allow(dead_code, missing_docs, missing_debug_implementations, missing_copy_implementations, non_camel_case_types, non_snake_case, non_upper_case_globals, unreachable_pub, unused_braces, unused_imports, unused_mut, unused_parens, unused_unsafe, unused_qualifications, unused_results, unused_variables, trivial_casts, trivial_numeric_casts, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
 use super::lez_rln_module_types as t__;
-use ::logos_rust_sdk::logos_sdk as sdk__;
+use ::logos_sdk as sdk__;
 type H__ = super::Hooks;
 
 /// The call-surface descriptor `_MODULE_call_surface` returns (INTERFACE §2.6).

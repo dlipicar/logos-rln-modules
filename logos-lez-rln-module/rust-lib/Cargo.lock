@@ -1044,7 +1044,7 @@ name = "lez_rln_module"
 version = "5.1.0"
 dependencies = [
  "borsh",
- "logos-rust-sdk",
+ "logos-sdk",
  "rand_chacha 0.3.1",
  "risc0-zkvm",
  "rln",
@@ -1095,12 +1095,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
-name = "logos-rust-sdk"
-version = "0.3.0"
-dependencies = [
- "serde",
- "serde_json",
-]
+name = "logos-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "macro_rules_attribute"

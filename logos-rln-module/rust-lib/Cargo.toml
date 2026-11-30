@@ -6,8 +6,8 @@ edition = "2021"
 rust-version = "1.89"
 
 [lib]
-name = "liblogos_rln_module"
-crate-type = ["staticlib"]
+name = "logos_rln_module"
+crate-type = ["cdylib", "rlib"]
 
 # Standalone crate: the empty table keeps cargo from adopting any workspace
 # found in a parent directory.
@@ -39,6 +39,5 @@ rln = { version = "3.0.0", default-features = false }
 # ChaCha20Rng for zerokit's seeded keygen (the RNG is chosen at type level).
 rand_chacha = "0.3"
 
-# The runtime SDK, staged by the module builder (codegen.rust) from the same
-# logos-rust-sdk rev its generator came from.
-logos-rust-sdk = { path = "../logos-rust-sdk-src" }
+# Logos Core Rust SDK (zero external dependencies).
+logos-sdk = { path = "../logos-sdk-rust/crates/logos-sdk" }
