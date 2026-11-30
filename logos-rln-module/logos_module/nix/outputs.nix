@@ -2,7 +2,8 @@
 {
   system,
   lez,
-  logosCore,
+  logosSdkCommon,
+  logosSdk,
   pkgs,
   # The repository root: the crate (logos-rln-module/rust-lib), lcn-rust-shim, and
   # lez_rln_module's contract.
@@ -34,7 +35,8 @@ let
   module = import ./module.nix {
     inherit
       pkgs
-      logosCore
+      logosSdkCommon
+      logosSdk
       crate
       libSrc
       testSrc

@@ -25,11 +25,11 @@ when defined(posix):
   import std/[json, os, posix, strutils, tables, tempfiles, times]
   import unittest2
   import results
-  import logos_sdk/cbor
-  import logos_sdk/commitment
-  import logos_sdk/iface/[accept, payload, provider]
-  import logos_sdk/kit/rc_types
-  import logos_sdk/testing/[bypath, kitruntime]
+  import logos_sdk_common/cbor
+  import logos_sdk_common/commitment
+  import logos_sdk_common/iface/[accept, payload, provider]
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/testing/[bypath, kitruntime]
   import ../generated/[rln_module_types, rln_module_configuration_types]
 
   const

@@ -10,9 +10,9 @@
 
 import std/os
 
-import logos_sdk/commitment
-import logos_sdk/iface/accept
-import logos_sdk/kit/rc_types
+import logos_sdk_common/commitment
+import logos_sdk_common/iface/accept
+import logos_sdk_common/contracts/rc_types
 
 import ../generated/lez_rln_module_kit
 

@@ -19,7 +19,7 @@
 import std/json
 import pkg/results
 
-import logos_sdk/iface/outcome
+import logos_sdk_common/iface/outcome
 import ../../generated/lez_rln_module_types
 
 const

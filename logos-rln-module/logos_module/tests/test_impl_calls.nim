@@ -12,8 +12,8 @@ import std/json
 import unittest2
 import pkg/chronos
 import pkg/results
-import logos_sdk/abi/cstatus
-import logos_sdk/iface/outcome
+import logos_sdk_common/abi/cstatus
+import logos_sdk_common/iface/outcome
 import ../generated/rln_module_types
 import ../src/module/[replies, calls]
 

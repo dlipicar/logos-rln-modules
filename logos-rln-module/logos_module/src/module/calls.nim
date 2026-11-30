@@ -14,7 +14,7 @@
 import std/json
 import pkg/chronos
 import pkg/results
-import logos_sdk/iface/outcome
+import logos_sdk_common/iface/outcome
 
 import ../../generated/rln_module_types
 import ./[census, replies]

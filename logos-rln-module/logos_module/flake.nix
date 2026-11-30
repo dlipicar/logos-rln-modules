@@ -17,10 +17,14 @@
   description = "rln_module: RLN membership management as a Logos Core module";
 
   inputs = {
-    # The SDK, its lcn-gen, Nim's overlay, nixpkgs, and the helpers that read nimble.lock.
-    # [IMPL] Core f01756e, as lez_rln_module's. Re-pinned after the lift.
-    logos-core-nim.url = "git+https://github.com/dlipicar/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd";
-    nixpkgs.follows = "logos-core-nim/nixpkgs";
+    # The language-neutral SDK base (Nim overlay, nixpkgs, nimble-deps helpers,
+    # logos_sdk_common/testing/bypath) and the Nim module-kit SDK (logos_sdk, lcn-gen).
+    logos-sdk-common.url = "github:dlipicar/logos-sdk-common/d8006f6d67f0e5746e92ab98dfc67342a82f51a7";
+    logos-sdk-nim = {
+      url = "github:dlipicar/logos-sdk-nim/4aa9e58a6373ea086e491ae4ef3cd916349f364c";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+    };
+    nixpkgs.follows = "logos-sdk-common/nixpkgs";
     # Only for the crate's toolchain: LEZ v0.3.1's nixpkgs and logos-nix overlays with the
     # rust-overlay lez_rln_module's lock gives it (Rust 1.99.0), so both crates build with
     # one Rust. Nothing of LEZ is built here.
@@ -32,12 +36,13 @@
     {
       self,
       nixpkgs,
-      logos-core-nim,
+      logos-sdk-common,
+      logos-sdk-nim,
       lez,
     }:
     let
       lib = nixpkgs.lib;
-      # The systems logos-core-nim builds for (G103 (b): Linux and macOS).
+      # The systems logos-sdk-common builds for (G103 (b): Linux and macOS).
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -47,10 +52,11 @@
         system:
         import ./nix/outputs.nix {
           inherit system lez;
-          logosCore = logos-core-nim;
+          logosSdkCommon = logos-sdk-common;
+          logosSdk = logos-sdk-nim;
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ (import "${logos-core-nim}/nix/nim-overlay.nix") ];
+            overlays = [ (import "${logos-sdk-common}/nix/nim-overlay.nix") ];
           };
           # The repository root: the crate, lcn-rust-shim and lez_rln_module's contract.
           root = ../..;

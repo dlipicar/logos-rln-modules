@@ -16,11 +16,14 @@
   description = "lez_rln_module: the LEZ RLN registry provider as a Logos Core module";
 
   inputs = {
-    # The SDK, its lcn-gen, Nim's overlay, nixpkgs, and the helpers that read nimble.lock.
-    # [IMPL] Core f01756e: the contract suites drive the library by path with T1's
-    # `logos_sdk/testing/bypath` (plan §8). Re-pinned after the lift.
-    logos-core-nim.url = "git+https://github.com/dlipicar/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd";
-    nixpkgs.follows = "logos-core-nim/nixpkgs";
+    # The language-neutral SDK base (Nim overlay, nixpkgs, nimble-deps helpers,
+    # logos_sdk_common/testing/bypath) and the Nim module-kit SDK (logos_sdk, lcn-gen).
+    logos-sdk-common.url = "github:dlipicar/logos-sdk-common/d8006f6d67f0e5746e92ab98dfc67342a82f51a7";
+    logos-sdk-nim = {
+      url = "github:dlipicar/logos-sdk-nim/4aa9e58a6373ea086e491ae4ef3cd916349f364c";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+    };
+    nixpkgs.follows = "logos-sdk-common/nixpkgs";
     # LEZ v0.3.1 by commit, with the rust-overlay logos-lez-rln-module's lock gives it
     # (flake.lock at d9f8b3d5: Rust 1.99.0). LEZ's other inputs are LEZ's own lock's.
     lez.url = "github:logos-blockchain/logos-execution-zone/1a003bfbfb89fcf987f62975cd08a401169e1b8c";
@@ -31,12 +34,13 @@
     {
       self,
       nixpkgs,
-      logos-core-nim,
+      logos-sdk-common,
+      logos-sdk-nim,
       lez,
     }:
     let
       lib = nixpkgs.lib;
-      # The systems logos-core-nim and LEZ both build for (G103 (b): Linux and macOS).
+      # The systems logos-sdk-common and LEZ both build for (G103 (b): Linux and macOS).
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -46,10 +50,11 @@
         system:
         import ./nix/outputs.nix {
           inherit system lez;
-          logosCore = logos-core-nim;
+          logosSdkCommon = logos-sdk-common;
+          logosSdk = logos-sdk-nim;
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ (import "${logos-core-nim}/nix/nim-overlay.nix") ];
+            overlays = [ (import "${logos-sdk-common}/nix/nim-overlay.nix") ];
           };
           # The repository root: the crate and lcn-rust-shim (nix/crate.nix).
           root = ../..;

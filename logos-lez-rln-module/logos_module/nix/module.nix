@@ -27,7 +27,8 @@
 # test-hook marker (G438).
 {
   pkgs,
-  logosCore,
+  logosSdkCommon,
+  logosSdk,
   # nix/crate.nix's static library and nix/lez.nix's `wallet_ffi`.
   crate,
   walletFfi,
@@ -42,13 +43,13 @@ let
   hostPlatform = pkgs.stdenv.hostPlatform;
   isDarwin = hostPlatform.isDarwin;
   nim = pkgs.nim-2_2;
-  lcnGen = lib.getExe logosCore.packages.${hostPlatform.system}.lcn-gen;
-  deps = import "${logosCore}/nix/nimble-deps.nix" {
+  lcnGen = lib.getExe logosSdk.packages.${hostPlatform.system}.lcn-gen;
+  deps = import "${logosSdkCommon}/nix/nimble-deps.nix" {
     inherit (pkgs) lib fetchgit;
     lockFile = ../nimble.lock;
     hashesFile = ./nimble-deps.json;
   };
-  nimDerivation = pkgs.callPackage "${logosCore}/nix/nim-derivation.nix" { inherit nim deps; };
+  nimDerivation = pkgs.callPackage "${logosSdkCommon}/nix/nim-derivation.nix" { inherit nim deps; };
   ext = if isDarwin then "dylib" else "so";
   libName = "liblogos_lez_rln_module.${ext}";
   exportsFlag =
@@ -68,7 +69,8 @@ let
     + " --passL:-Wl,-rpath,${wallet}/lib ${systemLibs}";
   definesLink = lib.optionalString hostPlatform.isLinux "--passL:-Wl,-z,defs";
   extraPaths = ''
-    echo '--path:"${logosCore}/sdk/src"' >> nimble.paths
+    echo '--path:"${logosSdkCommon}"' >> nimble.paths
+    echo '--path:"${logosSdk}"' >> nimble.paths
   '';
 
   # The crate's own test transport (wallet.rs, `wallet_ffi_test_transport`) in C, as its own
@@ -126,7 +128,7 @@ let
         mkdir -p build
         nim c --hints:off --mm:orc -d:release -d:noSignalHandler \
           ${lib.optionalString strict "-d:lcnKitStrictDestroy"} \
-          --import:logos_sdk/base/hostsignals \
+          --import:logos_sdk_common/base/hostsignals \
           ${exportsFlag} ${crateFlags wallet} ${definesLink} \
           --app:lib --nimMainPrefix:liblogos_lez_rln_module \
           --nimcache:$TMPDIR/nimcache-library -o:build/${libName} \
@@ -263,7 +265,8 @@ let
   devPaths = pkgs.runCommand "lez-rln-module-nimble-paths" { } (
     ''
       echo '--noNimblePath' > $out
-      echo '--path:"${logosCore}/sdk/src"' >> $out
+      echo '--path:"${logosSdkCommon}"' >> $out
+      echo '--path:"${logosSdk}"' >> $out
     ''
     + lib.concatMapStrings (dep: ''
       srcDir=$(sed -nE 's/^[[:space:]]*srcDir[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' \

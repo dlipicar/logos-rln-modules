@@ -18,8 +18,8 @@
 import std/json
 import pkg/results
 import pkg/chronos
-import logos_sdk/cbor
-import logos_sdk/iface/[accept, surface]
+import logos_sdk_common/cbor
+import logos_sdk_common/iface/[accept, surface]
 import logos_sdk/kit/routes
 
 import ../../generated/[rln_module_kit, lez_rln_module_calls]

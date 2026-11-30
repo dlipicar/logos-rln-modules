@@ -26,7 +26,8 @@
 # test-hook marker (G438).
 {
   pkgs,
-  logosCore,
+  logosSdkCommon,
+  logosSdk,
   # nix/crate.nix's static library.
   crate,
   # The repository's files the library needs, rooted at the repository; the second adds
@@ -39,13 +40,13 @@ let
   hostPlatform = pkgs.stdenv.hostPlatform;
   isDarwin = hostPlatform.isDarwin;
   nim = pkgs.nim-2_2;
-  lcnGen = lib.getExe logosCore.packages.${hostPlatform.system}.lcn-gen;
-  deps = import "${logosCore}/nix/nimble-deps.nix" {
+  lcnGen = lib.getExe logosSdk.packages.${hostPlatform.system}.lcn-gen;
+  deps = import "${logosSdkCommon}/nix/nimble-deps.nix" {
     inherit (pkgs) lib fetchgit;
     lockFile = ../nimble.lock;
     hashesFile = ./nimble-deps.json;
   };
-  nimDerivation = pkgs.callPackage "${logosCore}/nix/nim-derivation.nix" { inherit nim deps; };
+  nimDerivation = pkgs.callPackage "${logosSdkCommon}/nix/nim-derivation.nix" { inherit nim deps; };
   # Where the build runs inside the unpacked tree.
   sourceRoot = "source/logos-rln-module/logos_module";
   lezContract = "../../logos-lez-rln-module/logos_module/lez_rln_module.cddl";
@@ -65,7 +66,8 @@ let
   crateFlags = "--passL:${crate}/lib/libliblogos_rln_module.a ${systemLibs}";
   definesLink = lib.optionalString hostPlatform.isLinux "--passL:-Wl,-z,defs";
   extraPaths = ''
-    echo '--path:"${logosCore}/sdk/src"' >> nimble.paths
+    echo '--path:"${logosSdkCommon}"' >> nimble.paths
+    echo '--path:"${logosSdk}"' >> nimble.paths
   '';
 
   package = nimDerivation {
@@ -90,7 +92,7 @@ let
       ${extraPaths}
       mkdir -p build
       nim c --hints:off --mm:orc -d:release -d:noSignalHandler \
-        --import:logos_sdk/base/hostsignals \
+        --import:logos_sdk_common/base/hostsignals \
         ${exportsFlag} ${crateFlags} ${definesLink} \
         --app:lib --nimMainPrefix:liblogos_rln_module \
         --nimcache:$TMPDIR/nimcache-library -o:build/${libName} \
@@ -180,7 +182,8 @@ let
   devPaths = pkgs.runCommand "rln-module-nimble-paths" { } (
     ''
       echo '--noNimblePath' > $out
-      echo '--path:"${logosCore}/sdk/src"' >> $out
+      echo '--path:"${logosSdkCommon}"' >> $out
+      echo '--path:"${logosSdk}"' >> $out
     ''
     + lib.concatMapStrings (dep: ''
       srcDir=$(sed -nE 's/^[[:space:]]*srcDir[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' \

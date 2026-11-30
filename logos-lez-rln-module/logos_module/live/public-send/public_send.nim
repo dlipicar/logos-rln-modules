@@ -16,10 +16,10 @@
 
 import std/[json, monotimes, os, osproc, posix, strutils, times]
 import results
-import logos_sdk/commitment
-import logos_sdk/iface/accept
-import logos_sdk/kit/rc_types
-import logos_sdk/testing/[bypath, kitruntime]
+import logos_sdk_common/commitment
+import logos_sdk_common/iface/accept
+import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/testing/[bypath, kitruntime]
 import lez_rln_module_types, lez_rln_module_configuration_types
 
 proc die(msg: string) {.noreturn.} =
