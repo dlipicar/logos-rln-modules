@@ -6,13 +6,13 @@
   description = "rln_module: RLN membership management as a Logos Core module (Rust SDK)";
 
   inputs = {
-    logos-sdk-common.url = "github:dlipicar/logos-sdk-common/f99f545d8ac485f69cb35db4285f9a51cb19c073";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common/f99f545d8ac485f69cb35db4285f9a51cb19c073";
     logos-sdk-nim = {
-      url = "github:dlipicar/logos-sdk-nim/43d30bd58f3ae9f546167b0ef36a54f9cec466e3";
+      url = "github:logos-co/logos-sdk-nim/bd6c67f7a2ca3abf1c07b9e3be0fbad65a466ed7";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-sdk-rust = {
-      url = "github:dlipicar/logos-sdk-rust/2aee503bf96616e1951522b7d112a6b79d02af93";
+      url = "github:logos-co/logos-sdk-rust/09c315293aa2624ddb0eedbcdd898627f0aea271";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };
