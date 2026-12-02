@@ -1,6 +1,6 @@
 # lez_rln_module
 
-logos-lez-rln-module's crate (`liblogos_lez_rln_module` 5.1.0, unchanged) as a Logos Core module:
+logos-lez-rln-module's crate (`liblogos_lez_rln_module` 5.1.0) as a Logos Core module:
 the RLN registry's chain access on LEZ v0.3.1. It reads the registry (roots, Merkle proofs,
 memberships, bounds), submits the Register transaction, and holds the wallet that pays for it,
 against one LEZ sequencer.
@@ -18,32 +18,24 @@ against one LEZ sequencer.
 
 ## How it is built
 
-The module is a confined kit module (`lcn-gen kit --confined --async-api`) built against
-logos-core-nim's SDK. The crate is linked in as a static library with two additions that are not
-upstream's:
+The crate (`../rust-lib`) is the module: a `cdylib` that exports the module's symbols through
+logos-sdk-rust, with the bindings lcn-gen's Rust backend rendered from the contract
+(`src/generated/`). The module's side is `src/logos_module.rs`.
 
-- **lcn-rust-shim** (`../../lcn-rust-shim`), standing in for logos-rust-sdk 0.3.0 at the path the
-  crate's Cargo.toml names, so neither Cargo.toml nor Cargo.lock changes;
-- **the scaffold** (`rust/provider_gen.rs`), placed where the module builder's generator writes
-  its own: the generator's dispatch over the shim, and the C entry points the Nim module calls.
-
-A call runs as follows. The kit calls the handler on the module thread. The handler queues the
-call on one of the scaffold's lanes and returns a future. A lane is a set of Rust threads: two
-workers for `wallet_status` and `use_network`, four for the rest. The crate's handler blocks
-there. Its reply is posted back to the module thread through the kit's `lcn_kit_post`, which
-completes the future. No Nim code runs on a Rust thread.
+A call runs as follows. The SDK calls the handler on the module thread. The handler queues the call
+on one of two lanes, sets of Rust threads where the crate's handlers block: two workers for
+`wallet_status` and `use_network`, four for the rest. The reply goes back to the module thread.
 
 ```bash
-nix build 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-lez-rln-module/logos_module#lez-rln-module' --override-input logos-core-nim 'git+file:///path/to/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd'
+nix build 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-lez-rln-module/logos_module#lez-rln-module'
 ```
 
 | Output | What |
 |---|---|
 | `lez-rln-module` (default) | `lib/liblogos_lez_rln_module.{dylib,so}`, the contract, the configuration schema and its declaration (`configuration-declaration.cbor`) |
 | `lez-rln-module-stub-wallet` | the same library linked with the stub `wallet_ffi`, for the contract suites |
-| `lez-rln-crate` | the crate's static library; its 64 tests run in the build |
+| `lez-rln-crate` | the crate's library with the stub wallet; its tests run in the build |
 | `wallet-ffi`, `lez-sequencer` | LEZ v0.3.1's `wallet_ffi` and its standalone sequencer, from our copy of LEZ's recipe (`nix/lez.nix`) |
-| `dev-paths` | a `nimble.paths` for a checkout: copy it here, next to `config.nims` |
 
 The library links LEZ's `wallet_ffi` dynamically, loaded through an rpath to the store path it
 was linked with.
@@ -74,10 +66,7 @@ xcodebuild -downloadComponent MetalToolchain
 - **The canonical output.** On macOS the same derivation built twice is not the same bytes:
   `libwallet_ffi.dylib` differs in its `LC_UUID` and the ad-hoc signature over it, and
   `libwallet_ffi.a` differs in its first member header, which records the build user's group.
-  The module's own library differs as well, even against one `wallet_ffi`. Nim's C names for the
-  module's own types hash the absolute directory the sources were built in, and an unsandboxed
-  macOS build runs in a new directory each time (upstream draft 235). A source build is that
-  builder's own canonical copy. If it is collected and built again, its hashes change, and a
+  A source build is that builder's own canonical copy. If it is collected and built again, its hashes change, and a
   stored instance that recorded the old hash is refused.
 
 ## Configuration and the state directory
@@ -253,18 +242,20 @@ case, and the end-to-end run checks it across both modules.
 
 ## Tests
 
-- **Contract suites** (`tests/test_contract_*`) drive the library at `LEZ_RLN_LIBRARY` by path, as
-  a Module Host drives it, with logos-core-nim's `logos_sdk/testing/bypath`. Every case runs in a
-  child process. Each response is checked against the contract with the SDK's own checker. They
-  use the stub-wallet library, and a fake sequencer on loopback for `get_fee_state`.
-- **Implementation suites** (`tests/test_impl_*`) link the module's procedures, and the crate
-  with the stub wallet: the reply mapping, the wallet home, and the scaffold's entry points.
-  `test_impl_crate_home` has the crate provision a home itself, and checks that our
-  `wallet_config.json` and `network.json` are the crate's, as JSON.
-- Each suite runs under orc, refc and orc with `-d:release`, as `checks.<system>.lez-rln-module-<suite>-<mode>`.
+- **Contract suite** (`tests/test_contract_lez_rln`, `checks.<system>.lez-rln-module-test_contract_lez_rln`)
+  drives the library at `LEZ_RLN_LIBRARY` by path, as a Module Host drives it. Every case runs in
+  a child process, and each response is checked against the contract with the SDK's own checker.
+  It uses the stub-wallet library, and a fake sequencer on loopback for `get_fee_state`.
+- **Conformance** (`lez-rln-module-conform`), the **binary check** (`lez-rln-module-binary-check`),
+  the stub's names (`lez-rln-module-stub-names`), and the crate's own tests (`lez-rln-crate`).
+- On macOS, the Metal Toolchain checks above.
+
+**Not covered since the move to the Rust SDK:** the suites `tests/test_impl_*` tested the Nim
+module's procedures and do not run any more. With them went the tests of the reply mapping, of the
+wallet home, of the payer queue, and of the home the crate provisions itself.
 
 ```bash
-nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-lez-rln-module/logos_module' --override-input logos-core-nim 'git+file:///path/to/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd'
+nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-lez-rln-module/logos_module'
 ```
 
 ### The public-send test

@@ -56,6 +56,12 @@ in
     module.checks
     // {
       lez-rln-crate = module.stubCrate;
-    };
+    }
+    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (
+      import ./platform-checks.nix {
+        inherit pkgs lezBuild;
+        inherit (module) package;
+      }
+    );
   inherit lezBuild;
 }

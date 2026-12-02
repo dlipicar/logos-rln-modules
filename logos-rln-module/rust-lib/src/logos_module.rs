@@ -43,7 +43,7 @@ use sdk::runtime_control::logos::runtime_control::{
     RouteState,
 };
 use sdk::typed::BoundedText;
-use sdk::wipe::Sensitive;
+use sdk::wipe::{Sensitive, Wipe};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -125,6 +125,46 @@ fn tally(point: &str, key: &str) {
 fn census_json() -> String {
     let c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
     serde_json::to_string(&*c).unwrap_or_else(|_| "{}".into())
+}
+
+/// Zeroes every string of `v`, then leaves it null. Object keys are the crate's own names.
+fn wipe_json(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => s.wipe(),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(m) => m.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+    *v = serde_json::Value::Null;
+}
+
+/// A crate reply, zeroed when dropped: `unlock_keystore_auto`'s may hold the store's password,
+/// and a call that is cancelled or stopped drops its reply unread (INTERFACE §1.4.1).
+struct Reply(serde_json::Value);
+
+impl Reply {
+    fn take(mut self) -> serde_json::Value {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
+/// `crate::reply` for a reply that may hold a secret: the text is written into one buffer that
+/// does not grow, and the value is zeroed.
+pub(crate) fn marked_reply(result: Result<serde_json::Value, crate::ApiError>) -> String {
+    let Ok(value) = result else { return crate::reply(result) };
+    let value = Reply(value);
+    let mut text = Vec::with_capacity(8192);
+    if serde_json::to_writer(&mut text, &value.0).is_err() {
+        text.wipe();
+        return crate::reply(Err(crate::ApiError::internal("serialize reply")));
+    }
+    String::from_utf8(text).unwrap_or_default()
 }
 
 fn tstr_reply(s: String) -> serde_json::Value {
@@ -425,28 +465,32 @@ fn typed_error(e: &serde_json::Value) -> Option<Refusal> {
     Some(refusal(class, kind, message))
 }
 
-fn tstr_answer(text: String, bound: usize) -> Result<String, Refusal> {
-    let doc: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(v) if v.is_object() => v,
+/// The text of one reply. `Sensitive` zeroes it on every path that does not return it.
+type AnswerText = Sensitive<String>;
+
+fn tstr_answer(text: AnswerText, bound: usize) -> Result<AnswerText, Refusal> {
+    let doc = match serde_json::from_str::<serde_json::Value>(text.expose()).map(Reply) {
+        Ok(v) if v.0.is_object() => v,
         _ => return Err(malformed("the crate's reply is not one JSON object")),
     };
-    if let Some(e) = doc.get("error") {
+    if let Some(e) = doc.0.get("error") {
         let Some(r) = typed_error(e) else {
             return Err(malformed("the crate's in-band error is not its typed object"));
         };
         return Err(r);
     }
-    if text.len() > bound {
+    let len = text.expose().len();
+    if len > bound {
         return Err(refusal(
             t::FailureClass::Permanent,
             t::FailureKind::TooLarge,
-            Some(format!("{} bytes", text.len())),
+            Some(format!("{len} bytes")),
         ));
     }
     Ok(text)
 }
 
-fn result_answer(text: String, bound: usize) -> Result<String, Refusal> {
+fn result_answer(text: String, bound: usize) -> Result<AnswerText, Refusal> {
     let doc: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(v) if v.is_object() => v,
         _ => return Err(malformed("the crate's envelope is not one JSON object")),
@@ -476,7 +520,7 @@ fn result_answer(text: String, bound: usize) -> Result<String, Refusal> {
                 Some(format!("{} bytes", text.len())),
             ));
         }
-        return Ok(text);
+        return Ok(Sensitive::new(text));
     }
     let Some(err_str) = obj.get("error").and_then(|v| v.as_str()) else {
         return Err(malformed("a failed envelope's error is not text"));
@@ -490,7 +534,7 @@ fn result_answer(text: String, bound: usize) -> Result<String, Refusal> {
     Err(r)
 }
 
-fn answer_of(meth: &str, raw: Option<serde_json::Value>) -> Result<String, Refusal> {
+fn answer_of(meth: &str, raw: Option<Reply>) -> Result<AnswerText, Refusal> {
     let Some((dialect, bound)) = method_spec(meth) else {
         return Err(refusal(
             t::FailureClass::Permanent,
@@ -506,8 +550,8 @@ fn answer_of(meth: &str, raw: Option<serde_json::Value>) -> Result<String, Refus
         ));
     };
     match dialect {
-        Dialect::Tstr => match outer {
-            serde_json::Value::String(s) => tstr_answer(s, bound),
+        Dialect::Tstr => match outer.take() {
+            serde_json::Value::String(s) => tstr_answer(Sensitive::new(s), bound),
             serde_json::Value::Object(map) => {
                 let msg = map
                     .get("message")
@@ -519,6 +563,7 @@ fn answer_of(meth: &str, raw: Option<serde_json::Value>) -> Result<String, Refus
             _ => Err(malformed("an unreadable reply")),
         },
         Dialect::Result => {
+            let outer = outer.take();
             if let Some(map) = outer.as_object() {
                 if map.contains_key("code") && map.contains_key("origin") {
                     let msg = map
@@ -1002,7 +1047,7 @@ impl RlnAdapter {
         inv: Invocation,
         meth: &'static str,
         work: Box<dyn FnOnce(&crate::LogosRlnModuleImpl) -> serde_json::Value + Send + 'static>,
-    ) -> Pin<Box<dyn Future<Output = Result<Result<String, Refusal>, Failure>> + 'static>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Result<AnswerText, Refusal>, Failure>> + 'static>> {
         let destroying = self.destroying.get();
         let lane = Arc::clone(lane);
         let imp = Arc::clone(&self.imp);
@@ -1016,7 +1061,7 @@ impl RlnAdapter {
                     None,
                 )));
             }
-            let slot: Arc<OneshotSlot<Result<Result<String, Refusal>, Failure>>> =
+            let slot: Arc<OneshotSlot<Result<Result<AnswerText, Refusal>, Failure>>> =
                 OneshotSlot::new();
             let slot_run = Arc::clone(&slot);
             let slot_abort = Arc::clone(&slot);
@@ -1039,7 +1084,7 @@ impl RlnAdapter {
                         return;
                     }
                     tally("entered", meth);
-                    let raw = Some(work(&imp));
+                    let raw = Some(Reply(work(&imp)));
                     if CLOSED.load(Ordering::SeqCst) {
                         return;
                     }
@@ -1091,7 +1136,8 @@ impl RlnAdapter {
 macro_rules! rln_resp {
     ($ans:expr, $Resp:ident, $MapVal:ident, $MapFail:ident, $Max:literal) => {
         match $ans {
-            Ok(s) => match BoundedText::<1, $Max>::new(s) {
+            // The length was checked against the same bound, so the text moves into the response.
+            Ok(s) => match BoundedText::<1, $Max>::new(s.into_inner()) {
                 Ok(v) => Ok(t::$Resp::MapValue(t::$MapVal { value: v })),
                 Err(_) => Ok(t::$Resp::MapFailure(t::$MapFail {
                     failure: to_rln_failure(refusal(
@@ -1285,13 +1331,14 @@ impl ConfinedProvider for RlnAdapter {
         inv: Invocation,
         request: Sensitive<t::UnlockKeystoreRequest>,
     ) -> Pin<Box<dyn Future<Output = Result<t::UnlockKeystoreResponse, Failure>> + 'static>> {
-        let password = request.expose().password.as_str().to_owned();
+        // Zeroed when the job is dropped before it runs; the crate zeroes what it is given.
+        let password = Sensitive::new(request.expose().password.as_str().to_owned());
         drop(request);
         let fut = self.invoke_lane(
             &self.general_lane,
             inv,
             "unlock_keystore",
-            Box::new(move |imp| tstr_reply(imp.unlock_keystore(password))),
+            Box::new(move |imp| tstr_reply(imp.unlock_keystore(password.into_inner()))),
         );
         Box::pin(async move {
             let ans = fut.await?;
@@ -1635,5 +1682,111 @@ impl ConfinedProvider for RlnAdapter {
                 4096
             )
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)] // the allocator below
+mod tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::AtomicUsize;
+
+    /// What the tests mark. No other test of the crate writes it.
+    const NEEDLE: &[u8] = b"marked-payload-5f0c2a";
+
+    /// Counts freed blocks that still hold `NEEDLE`. `realloc` is the trait's own, so a buffer
+    /// that grows frees its old block through here too.
+    struct FreedScan;
+
+    static FREED_WITH_NEEDLE: AtomicUsize = AtomicUsize::new(0);
+
+    // SAFETY: every call goes to `System`, and a block is only read before it is freed.
+    unsafe impl GlobalAlloc for FreedScan {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // Zeroed, so the scan below never reads uninitialized memory.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let mut matched = 0;
+            for i in 0..layout.size() {
+                let b = unsafe { std::ptr::read_volatile(ptr.add(i)) };
+                matched = if b == NEEDLE[matched] {
+                    matched + 1
+                } else {
+                    usize::from(b == NEEDLE[0])
+                };
+                if matched == NEEDLE.len() {
+                    FREED_WITH_NEEDLE.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+            }
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: FreedScan = FreedScan;
+
+    fn needle() -> String {
+        String::from_utf8(NEEDLE.to_vec()).unwrap()
+    }
+
+    fn auto_unlock_reply() -> serde_json::Value {
+        let mut v = serde_json::json!({ "membership_count": 0, "unlocked": true });
+        v["secret"] = serde_json::Value::String(needle()); // moved, as the crate does
+        v
+    }
+
+    /// Runs `f` and returns how many freed blocks held the needle. One test uses it, since the
+    /// count is the process's.
+    fn freed_by(f: impl FnOnce()) -> usize {
+        let before = FREED_WITH_NEEDLE.load(Ordering::SeqCst);
+        f();
+        FREED_WITH_NEEDLE.load(Ordering::SeqCst) - before
+    }
+
+    #[test]
+    fn no_copy_of_a_marked_payload_is_freed_unzeroed() {
+        // The scan sees an unwiped copy, also one a growing buffer leaves behind.
+        assert!(freed_by(|| drop(needle())) > 0);
+        assert!(freed_by(|| drop(auto_unlock_reply().to_string())) > 0);
+
+        // The reply's whole way: the crate's value, its text, the parsed copy, the answer.
+        let n = freed_by(|| {
+            let reply = Reply(tstr_reply(marked_reply(Ok(auto_unlock_reply()))));
+            let answer = answer_of("unlock_keystore_auto", Some(reply)).ok().expect("an answer");
+            assert!(answer.expose().contains("\"secret\""));
+            drop(answer);
+        });
+        assert_eq!(n, 0);
+
+        // A reply nobody reads, one the crate malformed, and one over its bound.
+        assert_eq!(freed_by(|| drop(Reply(auto_unlock_reply()))), 0);
+        let n = freed_by(|| {
+            let text = Sensitive::new(format_needle("[\"", "\"]"));
+            assert!(tstr_answer(text, 4096).is_err());
+            let text = Sensitive::new(format_needle("{\"secret\":\"", "\"}"));
+            assert!(tstr_answer(text, 8).is_err());
+        });
+        assert_eq!(n, 0);
+    }
+
+    /// `head` + needle + `tail` in one allocation.
+    fn format_needle(head: &str, tail: &str) -> String {
+        let mut s = String::with_capacity(256);
+        s.push_str(head);
+        NEEDLE.iter().for_each(|b| s.push(*b as char));
+        s.push_str(tail);
+        s
+    }
+
+    #[test]
+    fn a_marked_reply_reads_as_the_plain_one() {
+        let value = serde_json::json!({ "membership_count": 2, "source": "created", "secret": "ab\"c" });
+        assert_eq!(marked_reply(Ok(value.clone())), crate::reply(Ok(value)));
+        let failed = || Err(crate::ApiError::internal("no"));
+        assert_eq!(marked_reply(failed()), crate::reply(failed()));
     }
 }

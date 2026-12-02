@@ -1696,7 +1696,7 @@ impl LogosRlnModuleImpl {
     }
 
     pub(crate) fn unlock_keystore_auto(&self) -> String {
-        reply(keychain::auto_unlock_impl())
+        logos_module::marked_reply(keychain::auto_unlock_impl())
     }
 
     pub(crate) fn remember_keystore_password(&self) -> String {

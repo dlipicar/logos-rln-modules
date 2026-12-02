@@ -1,6 +1,6 @@
 # rln_module
 
-logos-rln-module's crate (`liblogos_rln_module` 0.12.0, unchanged) as a Logos Core module: RLN
+logos-rln-module's crate (`liblogos_rln_module` 0.12.0) as a Logos Core module: RLN
 membership management. It keeps the sealed keystore and its identities, registers and tracks
 memberships, generates and validates RLN proofs, and counts each epoch's quota. It reaches the
 chain only through lez_rln_module ([`../../logos-lez-rln-module/logos_module`](../../logos-lez-rln-module/logos_module)),
@@ -29,39 +29,29 @@ over a route.
 
 ## How it is built
 
-As lez_rln_module: a confined kit module (`lcn-gen kit --confined --async-api`) built against
-logos-core-nim's SDK, with the crate linked in as a static library over **lcn-rust-shim**
-(`../../lcn-rust-shim`, at the path the crate's Cargo.toml names) and **the scaffold**
-(`rust/provider_gen.rs`, where the module builder's generator writes its own). It links nothing
-but the system: no `wallet_ffi`, and no Metal Toolchain on macOS.
+The crate (`../rust-lib`) is the module: a `cdylib` that exports the module's symbols through
+logos-sdk-rust, with the bindings lcn-gen's Rust backend rendered from the contract
+(`src/generated/`). The module's side is `src/logos_module.rs`. It links nothing but the system: no
+`wallet_ffi`, and no Metal Toolchain on macOS.
 
-A call runs as follows. The kit calls the handler on the module thread. The handler queues the
-call on one of the scaffold's lanes, sets of Rust threads where the crate's handlers block: two
-workers for `validate_proof` and `get_epoch_quota`, which delivery waits on and which never queue
-behind a registry read, and four for the rest. The reply is posted back to the module thread
-through the kit's `lcn_kit_post`. No Nim code runs on a Rust thread.
+A call runs as follows. The SDK calls the handler on the module thread. The handler queues the call
+on one of two lanes, sets of Rust threads where the crate's handlers block: two workers for
+`validate_proof` and `get_epoch_quota`, which delivery waits on and which never queue behind a
+registry read, and four for the rest. The reply goes back to the module thread.
 
-**The route to lez_rln_module.** The scaffold is the shim's transport. When the crate calls lez
-(its typed client, on its own threads), the call is posted to the module thread. There it is
-decoded into lez_rln_module's typed request and sent over the instance's route with the kit's
-`invokeAsync`. The reply goes back through `lcn_shim_reply`, which runs the crate's callback on
-the shim's one callback thread. The payloads go between the two module processes; the Runtime
-only sets up the route. The route opens at the first call (`establish_route`, then
-`materialize`), and again after it ends. A call with no route gets the SDK's no-client text, so
-the crate drops its client and builds it again.
+**The route to lez_rln_module.** When the crate calls lez, on its own threads, the call is posted
+to the module thread and sent over the instance's route with the generated typed client. The
+payloads go between the two module processes; the Runtime only sets up the route. The route opens
+at the first call (`establish_route`, then `materialize`), and again after it ends.
 
 ```bash
-nix build 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-rln-module/logos_module#rln-module' --override-input logos-core-nim 'git+file:///path/to/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd'
+nix build 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-rln-module/logos_module#rln-module'
 ```
 
 | Output | What |
 |---|---|
 | `rln-module` (default) | `lib/liblogos_rln_module.{dylib,so}`, the contract, the configuration schema and its declaration (`configuration-declaration.cbor`) |
-| `rln-crate` | the crate's static library; its 190 tests run in the build |
-| `dev-paths` | a `nimble.paths` for a checkout: copy it here, next to `config.nims` |
-
-The crate builds with lez_rln_module's Rust (LEZ v0.3.1's nixpkgs, rust-overlay `3100cf6f`,
-1.99.0), so both crates share one toolchain.
+| `rln-crate` | the crate's library; its tests run in the build |
 
 ## Configuration and the state directory
 
@@ -140,7 +130,7 @@ The module counts each call at every point it passes, by method (DECISIONS G656)
 | `arrived` | a method's handler |
 | `dispatched`, `refused` (by reason) | the dispatch onto a lane |
 | `entered`, `dropped` | the crate's one entry (`start` and `stop` too), and a lane job dropped at the close |
-| `posted_out`, `refused_out` (by reason) | the crate's outbound calls, at the scaffold |
+| `posted_out`, `refused_out` (by reason) | the crate's outbound calls, as the crate makes them |
 | `sent`, `not_sent` (by reason), `send_failed` | the same calls on the module thread: sent to lez or not, and the sends whose invocation failed, which may or may not have reached lez |
 | `event_posted`, `event_dropped`, `event_published`, `event_unpublished` | `membership_state_changed`, from the crate to the Runtime |
 
@@ -159,8 +149,8 @@ case, and the end-to-end run checks it across both modules.
   wake, so `stop()` detaches the pass after its 200 ms, and `_destroy` returns without it
   (`test_impl_destroy_waiting`):
   - **worst case:** one 5 s step after the stop. The thread then ends on its own; a lez read in
-    flight is failed at once by the closed shim;
-  - **nothing follows the stop:** no lez call and no post. The shim is closed, and the pass checks
+    flight is failed at once, since the route is closed;
+  - **nothing follows the stop:** no lez call and no post. The outbound side is closed, and the pass checks
     for the stop before each read;
   - **its safety rests on two rules:** the Runtime never unloads a library (RUNTIME §3.6, TF-03),
     and the Module Host ends the process right after `_destroy`. So the thread never runs under
@@ -185,51 +175,35 @@ case, and the end-to-end run checks it across both modules.
 - **A failed lez call is "failed (empty reply)" in the crate's answer.** The crate writes the cause
   (the SDK's text, or the route's refusal) to standard error only, which the Module Host keeps in
   the module's log.
-- **The password is not wiped on its way through.** The module's copies of `unlock_keystore`'s
-  password (the decoded request field and the JSON argument text it hands the scaffold) and the
-  scaffold's parsed argument are freed, not zeroed. The crate wipes its own.
+- **What the module zeroes.** Every copy it makes of `unlock_keystore`'s password and of
+  `unlock_keystore_auto`'s reply is zeroed once it is used or dropped, also when the call is
+  cancelled, refused or stopped. The response handed to the SDK is the SDK's to erase.
 - **The gifter is not ported.** Delegated registration (`"delegated":"true"` options) calls
   `rln_gifter_module`, to which rln_module has no route: such a call gets the SDK's no-client
   answer, as with no gifter deployed.
 
 ## Tests
 
-On macOS the suites run only inside a Nix build, as a Nix build user (`_nixbld<N>`): the crate's
-keychain backend runs the real `/usr/bin/security`, and `remember_keystore_password` writes
-through it. Each suite checks its effective user first and refuses otherwise. So:
+On macOS the contract suite runs only inside a Nix build, as a Nix build user (`_nixbld<N>`): the
+crate's keychain backend runs the real `/usr/bin/security`, and `remember_keystore_password` writes
+through it. The suite checks its effective user first and refuses otherwise, so it needs named
+build users. The crate's own tests only read the keychain, for an item that is not there.
 
-- the guard refuses on a single-user Nix install, where builds run as the invoking user, and on
-  an install with build ids but no named build users. These suites need named build users on
-  macOS;
-- the guard covers the module's suites, not the crate's own run by hand. That suite only reads the
-  keychain, for an item that is not there, and writes nothing through the real backend; the one
-  test that writes is the module's, behind the guard.
-
-The suites:
-
-- **Contract suite** (`tests/test_contract_rln`) drives the library at `RLN_LIBRARY` by path, as a
-  Module Host drives it, with logos-core-nim's `logos_sdk/testing/bypath`. Every case runs in a
+- **Contract suite** (`tests/test_contract_rln`, `checks.<system>.rln-module-test_contract_rln`)
+  drives the library at `RLN_LIBRARY` by path, as a Module Host drives it. Every case runs in a
   child process, and each response is checked against the contract with the SDK's own checker.
-  rln_module is a consumer whose route opens at its first call to lez, and the by-path stand-in
-  serves no Runtime Control, so these cases are the ones that never reach lez: no registry
-  tracked, `provision: false`. The cases that reach lez, and the event, run under the Runtime
-  (N-5d.7).
-- **Implementation suites** (`tests/test_impl_*`) link the module's procedures and the crate:
-  - `test_impl_replies`: the reply mapping, the lez wire, and the start configuration;
-  - `test_impl_calls`: a method call dispatches once, whatever it answers and however it ends
-    (I191), with a fake in place of the lanes;
-  - `test_impl_scaffold`: the scaffold's entry points, with a script standing in for
-    lez_rln_module (`tests/support/scaffolddriver.nim`). It runs the provisioning pass on an
-    unfunded payer through to `done`, and shows `membership_state_changed` from the read-back.
-    The script is a stub of the chain: no registry and no transaction. The chain path is
-    N-5d.7's;
-  - `test_impl_destroy_waiting`: `_destroy` while the pass waits for funding, in a process of
-    its own, since a process starts the crate once. `_destroy` returns within 1 s, the pass's
-    thread ends within one 5 s step, no thread of the crate's, the scaffold's or the shim's is
-    left, and nothing reaches lez after it.
-- Each suite runs under orc, refc and orc with `-d:release`, as
-  `checks.<system>.rln-module-<suite>-<mode>`; `checks.<system>.rln-crate` runs the crate's own.
+  The by-path stand-in serves no Runtime Control, so these cases never reach lez: no registry
+  tracked, `provision: false`.
+- **Conformance** (`rln-module-conform`): `lcn-conform` against the library.
+- **Binary check** (`rln-module-binary-check`): the exports and what the library links.
+- **The crate's tests** (`rln-crate`), with the module side's own in `src/logos_module.rs`. One of
+  them checks that no block the module frees still holds a marked payload.
+
+**Not covered since the move to the Rust SDK:** the suites `tests/test_impl_*` tested the Nim
+module's procedures and do not run any more. With them went the tests of `_destroy` during a
+waiting provisioning pass, of a call being dispatched once, and of the provisioning pass against
+a scripted lez_rln_module.
 
 ```bash
-nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-rln-module/logos_module' --override-input logos-core-nim 'git+file:///path/to/logos-core-nim?rev=f01756e9f5ed3d06d72095f1f86ef5713e7263dd'
+nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-rln-module/logos_module'
 ```
