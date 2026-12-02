@@ -490,7 +490,7 @@ fn read_marker(home: &Path) -> Result<Option<Binding>, String> {
 /// overwrites, whereas the other order would leave a config that reads as
 /// operator-configured and so is never checked. Each file is written to a
 /// sibling and renamed into place, so neither is ever seen half-written.
-fn provision_home(home: &Path, sequencer: &str, binding: &Binding) -> Result<(), String> {
+pub(crate) fn provision_home(home: &Path, sequencer: &str, binding: &Binding) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let marker = home.join(NETWORK_FILE);
     match binding {
