@@ -1686,6 +1686,9 @@ impl ConfinedProvider for RlnAdapter {
 }
 
 #[cfg(test)]
+mod reply_tests;
+
+#[cfg(test)]
 #[allow(unsafe_code)] // the allocator below
 mod tests {
     use super::*;
