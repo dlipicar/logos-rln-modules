@@ -528,6 +528,9 @@ pub(crate) fn progress(registry: &str) -> Option<(Step, String)> {
 }
 
 #[cfg(test)]
+mod scripted_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -538,6 +541,8 @@ mod tests {
     /// would add one more.
     #[test]
     fn a_later_pass_supersedes_the_one_still_waiting() {
+        // A ticket taken here would end a scripted pass.
+        let _serial = crate::lock(&crate::TEST_GLOBAL_LOCK);
         let first = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
         assert!(!superseded(first), "the only pass must not think itself stale");
 

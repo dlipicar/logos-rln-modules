@@ -634,7 +634,7 @@ pub(crate) enum LezOp {
 }
 
 impl LezOp {
-    fn method_name(&self) -> &'static str {
+    pub(crate) fn method_name(&self) -> &'static str {
         match self {
             LezOp::GetValidRoots { .. } => "get_valid_roots",
             LezOp::GetMerkleProofs { .. } => "get_merkle_proofs",
@@ -650,10 +650,16 @@ impl LezOp {
     }
 }
 
-type LezDone = Box<dyn FnOnce(Result<String, String>) + Send + 'static>;
-type LezDispatchFn = Arc<dyn Fn(LezOp, Duration, LezDone) + Send + Sync + 'static>;
+pub(crate) type LezDone = Box<dyn FnOnce(Result<String, String>) + Send + 'static>;
+pub(crate) type LezDispatchFn = Arc<dyn Fn(LezOp, Duration, LezDone) + Send + Sync + 'static>;
 
 static LEZ_DISPATCH: Mutex<Option<LezDispatchFn>> = Mutex::new(None);
+
+/// Stands in for the route to lez_rln_module. `None` takes it away.
+#[cfg(test)]
+pub(crate) fn set_lez_dispatch_for_test(dispatch: Option<LezDispatchFn>) {
+    *LEZ_DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) = dispatch;
+}
 
 pub(crate) fn call_lez_async(op: LezOp, timeout: Duration, done: LezDone) {
     let f = LEZ_DISPATCH.lock().unwrap_or_else(|e| e.into_inner()).clone();
