@@ -679,10 +679,51 @@ impl TimerHub {
 
 // -- one-payer registration queue (DECISIONS G652-G655) ---------------------------------------
 
-const WAIT_BOUND: Duration = Duration::from_secs(150);
-const HOLD_BOUND: Duration = Duration::from_secs(300);
-const POLL_EVERY: Duration = Duration::from_secs(2);
-const MAX_WAITERS: usize = 4;
+/// The queue's bounds (G652).
+#[derive(Clone, Copy)]
+struct Timing {
+    /// How long a call waits for its turn.
+    wait_bound: Duration,
+    /// How long a send holds the payer at most.
+    hold_bound: Duration,
+    /// How often a held payer's registration is read.
+    poll_every: Duration,
+    /// How many registrations may wait.
+    max_waiters: usize,
+}
+
+const TIMING: Timing = Timing {
+    wait_bound: Duration::from_secs(150),
+    hold_bound: Duration::from_secs(300),
+    poll_every: Duration::from_secs(2),
+    max_waiters: 4,
+};
+
+/// The crate calls the queue makes on the general lane. The tests give their own.
+#[derive(Clone)]
+struct QueueCalls {
+    register_member: Arc<dyn Fn(RegisterCall) -> String + Send + Sync>,
+    /// `get_membership(config, commitment)`.
+    get_membership: Arc<dyn Fn(String, String) -> String + Send + Sync>,
+}
+
+impl QueueCalls {
+    fn to_the_crate() -> Self {
+        QueueCalls {
+            register_member: Arc::new(|c: RegisterCall| {
+                crate::LogosLezRlnModuleImpl.register_member(
+                    c.config,
+                    c.payer,
+                    c.commitment,
+                    c.rate_limit,
+                )
+            }),
+            get_membership: Arc::new(|config, commitment| {
+                crate::LogosLezRlnModuleImpl.get_membership(config, commitment)
+            }),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct RegisterCall {
@@ -837,10 +878,21 @@ struct PayerQueue {
     timer: Arc<TimerHub>,
     general_lane: Arc<LanePool>,
     destroying: Rc<Cell<bool>>,
+    timing: Timing,
+    calls: QueueCalls,
 }
 
 impl PayerQueue {
     fn new(general_lane: Arc<LanePool>, destroying: Rc<Cell<bool>>) -> Rc<Self> {
+        Self::with(general_lane, destroying, TIMING, QueueCalls::to_the_crate())
+    }
+
+    fn with(
+        general_lane: Arc<LanePool>,
+        destroying: Rc<Cell<bool>>,
+        timing: Timing,
+        calls: QueueCalls,
+    ) -> Rc<Self> {
         let now = Instant::now();
         Rc::new(PayerQueue {
             state: RefCell::new(PayerState {
@@ -859,6 +911,8 @@ impl PayerQueue {
             timer: TimerHub::new(),
             general_lane,
             destroying,
+            timing,
+            calls,
         })
     }
 
@@ -1030,12 +1084,11 @@ impl PayerQueue {
                 }
             };
             if let Some(call) = poll_call {
+                let read = Arc::clone(&self.calls.get_membership);
                 let landed = match self
                     .dispatch_on_lane(
                         "get_membership",
-                        Box::new(move || {
-                            crate::LogosLezRlnModuleImpl.get_membership(call.config, call.commitment)
-                        }),
+                        Box::new(move || read(call.config, call.commitment)),
                         "queue_read",
                     )
                     .await
@@ -1053,7 +1106,7 @@ impl PayerQueue {
                 if st.stopping {
                     break;
                 }
-                st.next_poll = Instant::now() + POLL_EVERY;
+                st.next_poll = Instant::now() + self.timing.poll_every;
                 if landed {
                     st.holder.clear();
                     st.hold_call = None;
@@ -1080,7 +1133,7 @@ impl PayerQueue {
                         let wb = w.borrow();
                         st.holder = wb.identity.clone();
                         st.hold_call = Some(wb.call.clone());
-                        st.held_until = Instant::now() + HOLD_BOUND;
+                        st.held_until = Instant::now() + self.timing.hold_bound;
                     }
                     st.sending = Some(Rc::clone(&w));
                     {
@@ -1097,19 +1150,9 @@ impl PayerQueue {
 
             if let Some((w, shared)) = next_waiter {
                 let call = w.borrow().call.clone();
+                let send = Arc::clone(&self.calls.register_member);
                 let raw_res = self
-                    .dispatch_on_lane(
-                        "register_member",
-                        Box::new(move || {
-                            crate::LogosLezRlnModuleImpl.register_member(
-                                call.config,
-                                call.payer,
-                                call.commitment,
-                                call.rate_limit,
-                            )
-                        }),
-                        "queue_send",
-                    )
+                    .dispatch_on_lane("register_member", Box::new(move || send(call)), "queue_send")
                     .await;
                 let mut st = self.state.borrow_mut();
                 st.sending = None;
@@ -1142,8 +1185,8 @@ impl PayerQueue {
                         st.last_sent.clear();
                     }
                 } else {
-                    st.held_until = Instant::now() + HOLD_BOUND;
-                    st.next_poll = Instant::now() + POLL_EVERY;
+                    st.held_until = Instant::now() + self.timing.hold_bound;
+                    st.next_poll = Instant::now() + self.timing.poll_every;
                     st.last_sent = outcome.reply.clone();
                 }
                 w.borrow_mut().finish(outcome);
@@ -1161,7 +1204,7 @@ impl PayerQueue {
                 if !st.holder.is_empty() {
                     st.held_until.min(st.next_poll)
                 } else {
-                    Instant::now() + POLL_EVERY
+                    Instant::now() + self.timing.poll_every
                 }
             };
             let q = Rc::clone(&self);
@@ -1198,7 +1241,7 @@ impl PayerQueue {
         inv: Invocation,
         arrived: Instant,
     ) -> Result<SendOutcome, Failure> {
-        let deadline = arrived + WAIT_BOUND;
+        let deadline = arrived + self.timing.wait_bound;
         let mut cancelled_fut: Pin<Box<dyn Future<Output = ()> + 'static>> =
             Box::pin(inv.cancelled());
         let mut timer_registered = false;
@@ -1273,7 +1316,7 @@ impl PayerQueue {
                             t::FailureCode::Failed,
                             Some(format!(
                                 "an earlier registration from this payer is not confirmed after {} s; this one waited and nothing was sent",
-                                WAIT_BOUND.as_secs()
+                                self.timing.wait_bound.as_secs()
                             )),
                         )),
                         sent: Sent::Nothing,
@@ -1363,7 +1406,7 @@ impl PayerQueue {
                     w.borrow_mut().callers += 1;
                     tally("queue", "joined_waiting");
                     (Ok(w), false)
-                } else if identity != st.holder && st.waiters.len() >= MAX_WAITERS {
+                } else if identity != st.holder && st.waiters.len() >= self.timing.max_waiters {
                     tally("queue", "full");
                     let n = st.waiters.len();
                     (
@@ -1788,5 +1831,8 @@ impl ConfinedProvider for LezRlnAdapter {
 
 #[cfg(test)]
 mod home_tests;
+#[cfg(test)]
+#[allow(unsafe_code)] // the invocations
+mod payer_tests;
 #[cfg(test)]
 mod reply_tests;
