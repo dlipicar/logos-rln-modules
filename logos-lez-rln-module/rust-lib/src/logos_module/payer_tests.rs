@@ -9,6 +9,7 @@ use sdk::executor::ConfinedExecutor;
 use sdk::panic::FailState;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::task::Wake;
 use t::FailureCode as Code;
 
 // base58.rs's own vector, from a live deployment descriptor.
@@ -588,4 +589,31 @@ fn stop_while_the_payer_is_held_and_polled_ends_the_polls() {
     let polls = rig.polls();
     pause(300);
     assert_eq!(rig.polls(), polls);
+}
+
+/// The poll, the hold's end and the 150 s bound (G652) all come from the timer, so a deadline set
+/// while the timer wakes another is kept.
+#[test]
+fn the_timer_keeps_a_deadline_set_while_it_wakes_another() {
+    struct Woken(mpsc::Sender<()>);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+    struct SetsAnother(Arc<TimerHub>, Mutex<Option<Waker>>);
+    impl Wake for SetsAnother {
+        fn wake(self: Arc<Self>) {
+            let next = self.1.lock().unwrap().take().expect("woken once");
+            self.0.register(Instant::now() + Duration::from_millis(20), next);
+        }
+    }
+    let hub = TimerHub::new();
+    let (tx, rx) = mpsc::channel();
+    let next = Waker::from(Arc::new(Woken(tx)));
+    let first = Arc::new(SetsAnother(Arc::clone(&hub), Mutex::new(Some(next))));
+    hub.register(Instant::now() + Duration::from_millis(20), Waker::from(first));
+    let woken = rx.recv_timeout(Duration::from_secs(5));
+    hub.stop();
+    woken.expect("the second deadline was lost");
 }

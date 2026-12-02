@@ -627,12 +627,14 @@ impl TimerHub {
                             i += 1;
                         }
                     }
-                    drop(g);
-                    for w in ready {
-                        w.wake();
-                    }
-                    g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.stopped {
+                    if !ready.is_empty() {
+                        // A waker runs without the lock, and a deadline set meanwhile is not in
+                        // `next`: look again before waiting.
+                        drop(g);
+                        for w in ready {
+                            w.wake();
+                        }
+                        g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
                     match next {
