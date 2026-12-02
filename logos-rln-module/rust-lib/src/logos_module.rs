@@ -51,7 +51,7 @@ use std::io::Write;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -655,6 +655,28 @@ pub(crate) type LezDispatchFn = Arc<dyn Fn(LezOp, Duration, LezDone) + Send + Sy
 
 static LEZ_DISPATCH: Mutex<Option<LezDispatchFn>> = Mutex::new(None);
 
+/// One outbound call's completion, taken by whatever ends the call first.
+type Waiting = Mutex<Option<LezDone>>;
+
+/// The outbound calls that are still waiting.
+static OUTSTANDING: Mutex<Vec<Weak<Waiting>>> = Mutex::new(Vec::new());
+
+fn finish(waiting: &Waiting, r: Result<String, String>) {
+    let done = waiting.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(done) = done {
+        done(r);
+    }
+}
+
+/// `_destroy` fails every outbound call still waiting, so that the crate's workers wake (G554).
+/// `CLOSED` is set before: a call made from here on sees it.
+fn fail_outstanding() {
+    let all = std::mem::take(&mut *OUTSTANDING.lock().unwrap_or_else(|e| e.into_inner()));
+    for waiting in all.iter().filter_map(Weak::upgrade) {
+        finish(&waiting, Err("channel closed".to_owned()));
+    }
+}
+
 /// Stands in for the route to lez_rln_module. `None` takes it away.
 #[cfg(test)]
 pub(crate) fn set_lez_dispatch_for_test(dispatch: Option<LezDispatchFn>) {
@@ -1198,29 +1220,31 @@ impl ConfinedProvider for RlnAdapter {
         *LEZ_DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
             move |op: LezOp, timeout: Duration, done: LezDone| {
                 let meth = op.method_name();
+                let waiting: Arc<Waiting> = Arc::new(Mutex::new(Some(done)));
+                {
+                    let mut all = OUTSTANDING.lock().unwrap_or_else(|e| e.into_inner());
+                    all.retain(|w| w.strong_count() > 0);
+                    all.push(Arc::downgrade(&waiting));
+                }
                 if CLOSED.load(Ordering::SeqCst) {
                     tally("refused_out", &format!("{meth}/closed"));
-                    done(Err("channel closed".to_owned()));
+                    finish(&waiting, Err("channel closed".to_owned()));
                     return;
                 }
                 let timeout_ms = u64::try_from(timeout.as_millis()).ok().filter(|&ms| ms > 0);
                 let rs = Arc::clone(&rs_for_transport);
-                let done_cell = Arc::new(Mutex::new(Some(done)));
-                let done_for_task = Arc::clone(&done_cell);
+                let for_task = Arc::clone(&waiting);
                 let posted = poster.post(move || {
-                    spawn_local(async move {
-                        let Some(cb) = done_for_task.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        else {
-                            return;
-                        };
-                        forward_to_lez(rs, op, timeout_ms, cb).await;
-                    });
+                    spawn_local(forward_to_lez(
+                        rs,
+                        op,
+                        timeout_ms,
+                        Box::new(move |r| finish(&for_task, r)),
+                    ));
                 });
                 if !posted {
                     tally("refused_out", &format!("{meth}/closed"));
-                    if let Some(cb) = done_cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        cb(Err("channel closed".to_owned()));
-                    }
+                    finish(&waiting, Err("channel closed".to_owned()));
                     return;
                 }
                 tally("posted_out", meth);
@@ -1309,6 +1333,7 @@ impl ConfinedProvider for RlnAdapter {
         // Fable's order:
         // 1. Fail outbound calls immediately so crate workers wake.
         *LEZ_DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        fail_outstanding();
         // 2. Stop the crate.
         tally("entered", "stop");
         let _ = self.imp.stop();
