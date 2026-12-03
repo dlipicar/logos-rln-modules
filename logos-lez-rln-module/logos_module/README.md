@@ -103,7 +103,7 @@ The first start has one manual step:
 
 **How much a registration needs.** At submission the crate checks that the payer holds the
 registry's price plus a fee reserve, and refuses with `insufficient-balance`, naming the amount,
-when it does not (`lib.rs:649-690`):
+when it does not (`lib.rs`, `preflight_register`):
 
 - the price: `price_per_unit × rate_limit` (`get_registry_bounds`);
 - the reserve: `10,000,000 × next_base_fee_exec_ceiling + 100,000 × next_base_fee_stor_ceiling`.
@@ -179,9 +179,9 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
   registrations of different identities inside one settlement window would carry one nonce. Both
   would answer `pending`, and the sequencer would drop one with nothing said (upstream draft 242).
   Every registration's fee is paid by the module's own payer, whatever `payer_account_id` names
-  (`lib.rs:426-432`), so they all share that nonce. So `register_member` waits, holding no thread,
-  until the earlier registration is on the chain, or a reply has shown nothing was sent, or 300 s
-  have passed since the last send. While it waits, every other method is served.
+  (`lib.rs`, `fee_payer_hex`), so they all share that nonce. So `register_member` waits, holding no
+  thread, until the earlier registration is on the chain, or a reply has shown nothing was sent, or
+  300 s have passed since the last send. While it waits, every other method is served.
   - A call still waiting for its turn after 150 s is answered `failed`, its detail saying that an
     earlier registration is not confirmed and that nothing was sent. It can be retried. 150 s is
     inside rln_module's 190 s deadline. The bound is on the wait for the turn only: once a call is
@@ -202,7 +202,7 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
   - **A registration not settled 300 s after the module's last send, a re-send by the crate's
     watcher included.** The payer is then freed, and the next registration can carry the same
     nonce (draft 242). Until its own 300 s are up, the crate's watcher sends a registration again
-    when its transaction was included but registered nothing (`lib.rs:705, 757-769`). The module
+    when its transaction was included but registered nothing (`lib.rs`, `register_watch`). The module
     does not see that send, so its hold can end while the re-sent transaction is still unsettled.
   - **The queue is in memory.** A restart forgets a registration still unconfirmed. rln_module's
     pass after a restart sends its first registry first, so it re-tracks that registration. Only
@@ -215,8 +215,12 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
 - **A `pending` reply is not an outcome.** Its `leaf_index` is the leaf the crate planned, not one
   the chain assigned. A transaction the sequencer accepted and then lost (the mempool is in memory,
   so a sequencer restart loses it) answers the same `pending` as a live one. The same process gets
-  that reply back for 300 s (the in-flight entry, `lib.rs:983-1010`). After that, or from a new
-  process, a call sends again, and a retry does not pay twice.
+  that reply back for 300 s (`REG_IN_FLIGHT` in `lib.rs`). After that, or from a new process, a
+  call reads the membership first. If the earlier registration has landed, the call answers
+  `already_registered` and spends nothing. If it is still unsettled, the call sends again, and one
+  of the two registers. The other is dropped when it carries the same nonce (draft 242), or, by the
+  crate's own account, pays a registration's gas for nothing (the comment on `RegisterWatch` in
+  `lib.rs`). No test covers that case, so read `get_membership` before a retry.
 
 ## The registry
 
