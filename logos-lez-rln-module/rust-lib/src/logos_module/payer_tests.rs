@@ -568,8 +568,11 @@ fn stop_answers_every_caller_and_leaves_no_task() {
     let began = Instant::now();
     rig.stop();
     assert!(began.elapsed() < Duration::from_secs(1));
-    assert_eq!(code(&b.outcome()), Code::Stopping);
-    assert!(a.outcome().answer.is_err());
+    // The sent call is cancelled, and its record does not say that nothing was sent (G655).
+    let (a, b) = (a.outcome(), b.outcome());
+    assert!(a.cancelled, "the sent call was answered {:?}", code(&a));
+    assert!(a.sent == Sent::Unknown);
+    assert!(code(&b) == Code::Stopping && !b.cancelled && b.sent == Sent::Nothing);
     until("the queue's tasks ended", || rig.exec.live_tasks() == 0);
     assert_eq!(rig.lane.running_jobs(), 1);
     assert_eq!(code(&rig.register(call(3)).outcome()), Code::Stopping);

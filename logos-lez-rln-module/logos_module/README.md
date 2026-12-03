@@ -196,6 +196,8 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
   - A call for an identity already in flight or waiting shares that call's turn and its answer.
     It is not queued twice.
   - Confirm a registration with `get_membership`, never with the `pending` reply.
+  - After CANCELLED, NOT_READY, TIMEOUT, TRANSPORT_ERROR or MODULE_ERROR the registration may have
+    been sent: read `get_membership` before sending it again (G655).
 - **What the queue cannot cover:**
   - **A registration not settled 300 s after the module's last send, a re-send by the crate's
     watcher included.** The payer is then freed, and the next registration can carry the same

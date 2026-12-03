@@ -752,6 +752,12 @@ fn stopping_outcome() -> SendOutcome {
     }
 }
 
+/// A registration whose send was out when the queue stopped (G655). Its reply is dropped, so the
+/// module has no outcome to answer, and it may have been sent.
+fn cancelled_outcome() -> SendOutcome {
+    SendOutcome { sent: Sent::Unknown, cancelled: true, ..stopping_outcome() }
+}
+
 fn base58_account(text: &str) -> String {
     const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut bytes = vec![0u8];
@@ -964,7 +970,7 @@ impl PayerQueue {
         let mut st = self.state.borrow_mut();
         st.stopping = true;
         if let Some(s) = st.sending.as_ref() {
-            s.borrow_mut().finish(stopping_outcome());
+            s.borrow_mut().finish(cancelled_outcome());
         }
         for w in &st.waiters {
             let mut wb = w.borrow_mut();
@@ -1159,7 +1165,7 @@ impl PayerQueue {
                 let mut st = self.state.borrow_mut();
                 st.sending = None;
                 if st.stopping {
-                    w.borrow_mut().finish(stopping_outcome());
+                    w.borrow_mut().finish(cancelled_outcome());
                     break;
                 }
                 let outcome = match raw_res {
