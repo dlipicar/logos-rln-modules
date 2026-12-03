@@ -306,7 +306,7 @@ fn one_registration_is_sent_once_and_holds_the_payer() {
     let rig = Rig::new(ROOMY);
     let o = rig.register(call(1)).outcome();
     assert_eq!(o.answer.unwrap(), pending_reply(&commitment(1)));
-    assert!(o.sent == Sent::Sent && rig.held());
+    assert!(o.sent == Sent::Registration && rig.held());
     until("a poll", || rig.polls() > 1);
     assert_eq!(rig.sent(), [commitment(1)]);
 }
@@ -369,7 +369,7 @@ fn a_hold_that_ends_by_time_sends_the_waiter() {
     let o = b.outcome();
     assert!((1500..6000).contains(&began.elapsed().as_millis()), "{:?}", began.elapsed());
     assert_eq!(o.answer.unwrap(), pending_reply(&commitment(2)));
-    assert!(o.sent == Sent::Sent && rig.polls() > 0);
+    assert!(o.sent == Sent::Registration && rig.polls() > 0);
     assert_eq!(rig.sent(), [commitment(1), commitment(2)]);
 }
 
@@ -523,7 +523,7 @@ fn a_send_the_wallet_failed_is_failed_and_holds_to_the_holds_end() {
     let began = Instant::now();
     let a = rig.register(call(1)).outcome();
     assert!(code(&a) == Code::Failed && detail(&a).contains("wallet_ffi error 7"));
-    assert!(a.sent == Sent::Sent && rig.held());
+    assert!(a.sent == Sent::Registration && rig.held());
     let b = rig.register(call(2)).outcome(); // at 1 s
     assert!(detail(&b).contains("not confirmed") && rig.sent().len() == 1 && rig.held());
     pause(1000);

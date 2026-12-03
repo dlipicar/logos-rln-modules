@@ -478,7 +478,7 @@ fn answer_of(meth: &str, raw: Option<serde_json::Value>) -> Answer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sent {
     Nothing,
-    Sent,
+    Registration,
     Unknown,
 }
 
@@ -502,7 +502,7 @@ fn sent_of(raw: &Option<serde_json::Value>) -> Sent {
         return Sent::Nothing;
     }
     if doc.get("pending").and_then(|v| v.as_bool()) == Some(true) {
-        return Sent::Sent;
+        return Sent::Registration;
     }
     Sent::Unknown
 }

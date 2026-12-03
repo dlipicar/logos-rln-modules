@@ -320,12 +320,7 @@ fn registry_canonical(raw: &str) -> String {
 
 fn crate_environment_set() -> Option<&'static str> {
     const CRATE_ENV: [&str; 1] = ["LOGOS_RLN_DISABLE_AUTO_UNLOCK"];
-    for name in CRATE_ENV {
-        if std::env::var_os(name).is_some() {
-            return Some(name);
-        }
-    }
-    None
+    CRATE_ENV.into_iter().find(|name| std::env::var_os(name).is_some())
 }
 
 fn check_started(text: &str, config: &Configuration) -> Result<(), String> {
@@ -1060,6 +1055,9 @@ impl<T> Future for LaneFuture<T> {
 
 // -- ConfinedProvider adapter -----------------------------------------------------------------
 
+/// What a lane answers: the crate's answer or refusal, or the invocation's own failure.
+type LaneAnswer = Result<Result<AnswerText, Refusal>, Failure>;
+
 struct RlnAdapter {
     imp: Arc<crate::LogosRlnModuleImpl>,
     destroying: Rc<Cell<bool>>,
@@ -1075,7 +1073,7 @@ impl RlnAdapter {
         inv: Invocation,
         meth: &'static str,
         work: Box<dyn FnOnce(&crate::LogosRlnModuleImpl) -> serde_json::Value + Send + 'static>,
-    ) -> Pin<Box<dyn Future<Output = Result<Result<AnswerText, Refusal>, Failure>> + 'static>> {
+    ) -> Pin<Box<dyn Future<Output = LaneAnswer> + 'static>> {
         let destroying = self.destroying.get();
         let lane = Arc::clone(lane);
         let imp = Arc::clone(&self.imp);
@@ -1089,8 +1087,7 @@ impl RlnAdapter {
                     None,
                 )));
             }
-            let slot: Arc<OneshotSlot<Result<Result<AnswerText, Refusal>, Failure>>> =
-                OneshotSlot::new();
+            let slot: Arc<OneshotSlot<LaneAnswer>> = OneshotSlot::new();
             let slot_run = Arc::clone(&slot);
             let slot_abort = Arc::clone(&slot);
             let job_id = lane.alloc_job_id();

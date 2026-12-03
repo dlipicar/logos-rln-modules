@@ -153,8 +153,8 @@ fn a_detail_is_cut_to_256_bytes_at_a_character_boundary() {
 fn sent_of_reads_what_was_sent() {
     let is = |raw: Option<Value>, want: Sent| assert!(sent_of(&raw) == want, "{raw:?}");
     // The crate's `pending` reply, and its in-flight placeholder.
-    is(lit(r#"{"leaf_index":4,"tx_result":"ab","pending":true}"#), Sent::Sent);
-    is(lit(r#"{"leaf_index":4,"pending":true}"#), Sent::Sent);
+    is(lit(r#"{"leaf_index":4,"tx_result":"ab","pending":true}"#), Sent::Registration);
+    is(lit(r#"{"leaf_index":4,"pending":true}"#), Sent::Registration);
     // A refusal, already_registered, the empty text, the SDK's rejection, no such method.
     is(lit(r#"{"error":"insufficient_balance: 3 < 5"}"#), Sent::Nothing);
     is(lit(r#"{"error":"something new"}"#), Sent::Nothing);
@@ -184,7 +184,7 @@ fn a_send_the_wallet_failed_is_failed_and_still_read_as_sent() {
              get_membership"
         )
     );
-    assert!(sent_of(&lit(&pending_around(&errored, true))) == Sent::Sent);
+    assert!(sent_of(&lit(&pending_around(&errored, true))) == Sent::Registration);
     assert_eq!(refused("register_member", &pending_around(&errored, false)).code, Code::Failed);
 
     let hashed = json!({ "error": "", "success": false, "tx_hash": "ab12" });
