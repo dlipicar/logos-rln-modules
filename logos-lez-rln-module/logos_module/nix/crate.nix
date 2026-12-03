@@ -20,11 +20,20 @@ let
   # transitive `#[no_mangle]` symbols like `rln`'s `ffi_*` from leaking).
   cdylibLinker = pkgs.writeShellScript "logos-cdylib-cc" ''
     args=()
+    prev=
     for a in "$@"; do
       case "$a" in
         -Wl,--version-script=*/list|-Wl,-exported_symbols_list,*/list) ;;
-        *) args+=("$a") ;;
+        *)
+          # On macOS rustc gives the option and its list as two arguments.
+          if [[ $prev == -Wl,-exported_symbols_list && $a == -Wl,*/list ]]; then
+            unset 'args[-1]'
+          else
+            args+=("$a")
+          fi
+          ;;
       esac
+      prev=$a
     done
     exec ${pkgs.stdenv.cc}/bin/cc "''${args[@]}"
   '';
