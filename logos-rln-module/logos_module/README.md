@@ -141,13 +141,29 @@ case, and the end-to-end run checks it across both modules.
 
 ## Limits
 
+- **A panic ends the host process.** The crate keeps `[profile.release] panic = "abort"`, as
+  upstream ships it, so the process ends with SIGABRT.
+  - No `MODULE_ERROR` answer, no `report_failure`, no `_destroy` and no SDK teardown follow. A
+    caller gets what the Runtime gives for a lost host process, the instance turns `error`, its
+    routes fail, and it is restarted only as the configured policy says
+    (`rln-module-host-lost` checks the state and the routes).
+  - The wipes owed on a failure path do not run. A core image, where enabled, holds what was in
+    memory: the keystore password during the unlock, and the identity secret.
+  - The crate's panic hook prints the payload of any panic to standard error, the SDK's threads'
+    included. That lasts until the SDK can re-install its own hook for the whole library and the
+    pin here is bumped (owed).
+  - Never `direct_dynamic`: there the process is the Runtime's.
+  - Why it stays: the crate has threads outside the SDK's guard, and they were shipped fail-stop.
+    Their own `catch_unwind` (`poller.rs:62`, `roots.rs:118`, `lib.rs:1204-1220`) never catches
+    under the release profile. Without `abort` it would, a path upstream runs only in debug
+    builds.
 - **The crate's `stop()` detaches workers** still in a registry read. `_destroy` fails every
   outbound call still waiting, runs `stop()`, closes the lanes and waits 200 ms. A worker still
   inside a handler is left to the process's end; its reply is dropped.
 - **`_destroy` leaves a waiting provisioning pass to end by itself** (wrap-as-is; upstream draft
   236). The funding wait and the wallet wait sleep in 5 s steps that the crate's `stop()` cannot
   wake, so `stop()` detaches the pass after its 200 ms, and `_destroy` returns without it
-  (`test_impl_destroy_waiting`):
+  (`rust-lib/tests/destroy_while_waiting_for_funds.rs`):
   - **worst case:** one 5 s step after the stop. The thread then ends on its own; a lez read in
     flight is failed at once, since the route is closed;
   - **nothing follows the stop:** no lez call and no post. The outbound side is closed, and the pass checks
@@ -196,13 +212,21 @@ build users. The crate's own tests only read the keychain, for an item that is n
   tracked, `provision: false`.
 - **Conformance** (`rln-module-conform`): `lcn-conform` against the library.
 - **Binary check** (`rln-module-binary-check`): the exports and what the library links.
-- **The crate's tests** (`rln-crate`), with the module side's own in `src/logos_module.rs`. One of
-  them checks that no block the module frees still holds a marked payload.
+- **Lost host** (`rln-module-host-lost`, Linux): `tests/test_host_lost.py` runs the module under
+  a real logosd in a Module Host, ends that process with SIGABRT, and checks the instance and its
+  route. It uses logos-sdk-rust's hosted harness and the logosd of its lock.
+- **The crate's tests** (`rln-crate`), with the module side's own:
+  - `src/logos_module.rs`: no block the module frees still holds a marked payload;
+  - `src/logos_module/reply_tests.rs`: the replies and errors as the contract's responses, the
+    calls to lez and its answers, and the configuration;
+  - `src/ensure/scripted_tests.rs`: the provisioning pass against a scripted lez_rln_module, one
+    test for each way it ends or waits;
+  - `tests/*.rs`: the whole module, one instance per test process, between a Runtime and a
+    lez_rln_module that are the test. `one_dispatch_per_call` provisions, makes every call and
+    checks the census; `destroy_while_waiting_for_funds` and `destroy_with_a_read_out` check
+    `_destroy`. On macOS they too run only as a Nix build user.
 
-**Not covered since the move to the Rust SDK:** the suites `tests/test_impl_*` tested the Nim
-module's procedures and do not run any more. With them went the tests of `_destroy` during a
-waiting provisioning pass, of a call being dispatched once, and of the provisioning pass against
-a scripted lez_rln_module.
+The suites `tests/test_impl_*` tested the Nim module's procedures and do not run any more.
 
 ```bash
 nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-rln-module/logos_module'

@@ -156,6 +156,18 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
 
 ## Limits
 
+- **A panic ends the host process.** The crate keeps `[profile.release] panic = "abort"`, as
+  upstream ships it, so the process ends with SIGABRT.
+  - No `MODULE_ERROR` answer, no `report_failure`, no `_destroy` and no SDK teardown follow. A
+    caller gets what the Runtime gives for a lost host process, the instance turns `error`, its
+    routes fail, and it is restarted only as the configured policy says
+    (`lez-rln-module-host-lost` checks the state and the routes).
+  - The wipes owed on a failure path do not run. A core image, where enabled, holds what was in
+    memory, the open wallet included.
+  - Never `direct_dynamic`: there the process is the Runtime's.
+  - Why it stays: the crate has threads outside the SDK's guard, and they were shipped fail-stop.
+    Without `abort`, a panic on the registration watcher (`lib.rs:631`) or the wallet's bring-up
+    (`wallet.rs:850`) would end that thread only, and the instance would keep serving.
 - **The wallet's bring-up has no stop flag** (L8). `_destroy` closes the lanes and waits 200 ms.
   A worker still inside a handler, and the bring-up thread, are left to the process's end. Their
   replies are dropped.
@@ -247,12 +259,17 @@ case, and the end-to-end run checks it across both modules.
   a child process, and each response is checked against the contract with the SDK's own checker.
   It uses the stub-wallet library, and a fake sequencer on loopback for `get_fee_state`.
 - **Conformance** (`lez-rln-module-conform`), the **binary check** (`lez-rln-module-binary-check`),
-  the stub's names (`lez-rln-module-stub-names`), and the crate's own tests (`lez-rln-crate`).
+  and the stub's names (`lez-rln-module-stub-names`).
+- **Lost host** (`lez-rln-module-host-lost`, Linux): rln_module's `tests/test_host_lost.py` runs
+  the stub-wallet library under a real logosd in a Module Host, ends that process with SIGABRT,
+  and checks the instance and its route.
+- **The crate's tests** (`lez-rln-crate`), with the module side's own in `src/logos_module/`:
+  `reply_tests.rs` (the replies as the contract's responses), `home_tests.rs` (the wallet home,
+  and that it is what the crate provisions itself) and `payer_tests.rs` (the payer queue). That
+  each call is dispatched once is the contract suite's census check.
 - On macOS, the Metal Toolchain checks above.
 
-**Not covered since the move to the Rust SDK:** the suites `tests/test_impl_*` tested the Nim
-module's procedures and do not run any more. With them went the tests of the reply mapping, of the
-wallet home, of the payer queue, and of the home the crate provisions itself.
+The suites `tests/test_impl_*` tested the Nim module's procedures and do not run any more.
 
 ```bash
 nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-lez-rln-module/logos_module'
