@@ -194,9 +194,10 @@ case, and the end-to-end run checks it across both modules.
 - **What the module zeroes.** Every copy it makes of `unlock_keystore`'s password and of
   `unlock_keystore_auto`'s reply is zeroed once it is used or dropped, also when the call is
   cancelled, refused or stopped. The response handed to the SDK is the SDK's to erase.
-- **The gifter is not ported.** Delegated registration (`"delegated":"true"` options) calls
-  `rln_gifter_module`, to which rln_module has no route: such a call gets the SDK's no-client
-  answer, as with no gifter deployed.
+- **The gifter is not ported.** Delegated registration (`"delegated":"true"` options) needs
+  `rln_gifter_module`, to which rln_module has no route. `register_membership` then answers
+  `provider_failure`, "rln_gifter_module is not available on logos-sdk-rust", and calls nothing. The
+  credential was minted before that, and its record stays as failed.
 
 ## Tests
 
