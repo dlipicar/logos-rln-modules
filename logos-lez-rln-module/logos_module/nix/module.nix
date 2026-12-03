@@ -230,12 +230,30 @@ let
       --lang rust --placement process --allow-undef-prefix wallet_ffi_ ${floorFlag} 2>&1 | tee $out
   '';
 
+  # The Runtime's side of a panic: a real logosd, and the module's host ended with SIGABRT.
+  # logosd is the one logos-sdk-rust's own hosted check uses, by the same lock.
+  logosd = logosSdkRust.inputs.logosd-nim.packages.${system};
+  hostLost = pkgs.runCommand "lez-rln-module-host-lost" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    set -euo pipefail
+    python3 ${root + "/logos-rln-module/logos_module/tests/test_host_lost.py"} \
+      --harness ${logosSdkRust}/tests/hosted \
+      --logosd ${logosd.logosd} \
+      --logosctl ${logosd.logosctl}/bin/logosctl \
+      --desc-tools ${logosSdkRust.packages.${system}.desc-tools}/bin/desc_tools \
+      --module lez_rln_module \
+      --library ${stubPackage}/lib/${libName} \
+      --package ${stubPackage} \
+      --configuration '{}' \
+      --method wallet_status 2>&1 | tee $out
+  '';
+
   checks = {
     lez-rln-module-stub-names = stubNames;
     lez-rln-module-test_contract_lez_rln = contractSuite;
     lez-rln-module-conform = conformCheck;
     lez-rln-module-binary-check = moduleCheck;
-  };
+  }
+  // lib.optionalAttrs hostPlatform.isLinux { lez-rln-module-host-lost = hostLost; };
 in
 {
   inherit

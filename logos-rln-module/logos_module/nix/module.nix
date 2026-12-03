@@ -189,11 +189,29 @@ let
       --lang rust --placement process ${floorFlag} 2>&1 | tee $out
   '';
 
+  # The Runtime's side of a panic: a real logosd, and the module's host ended with SIGABRT.
+  # logosd is the one logos-sdk-rust's own hosted check uses, by the same lock.
+  logosd = logosSdkRust.inputs.logosd-nim.packages.${system};
+  hostLost = pkgs.runCommand "rln-module-host-lost" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    set -euo pipefail
+    python3 ${../tests/test_host_lost.py} \
+      --harness ${logosSdkRust}/tests/hosted \
+      --logosd ${logosd.logosd} \
+      --logosctl ${logosd.logosctl}/bin/logosctl \
+      --desc-tools ${logosSdkRust.packages.${system}.desc-tools}/bin/desc_tools \
+      --module rln_module \
+      --library ${package}/lib/${libName} \
+      --package ${package} \
+      --configuration '{"epoch_size_sec": 10, "provision": false}' \
+      --method lock_keystore 2>&1 | tee $out
+  '';
+
   checks = {
     rln-module-test_contract_rln = contractSuite;
     rln-module-conform = conformCheck;
     rln-module-binary-check = moduleCheck;
-  };
+  }
+  // lib.optionalAttrs hostPlatform.isLinux { rln-module-host-lost = hostLost; };
 in
 {
   inherit package checks;
