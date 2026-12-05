@@ -164,6 +164,10 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
     (`lez-rln-module-host-lost` checks the state and the routes).
   - The wipes owed on a failure path do not run. A core image, where enabled, holds what was in
     memory, the open wallet included.
+  - No panic of this library prints its message. `init` gives the SDK's panic hook the whole
+    library (`HookScope::WholeLibrary`): a panic on any of its threads writes its location and a
+    fixed text. LEZ's `wallet_ffi` is a library of its own, with its own standard library and
+    hook, and a panic inside it prints its message as LEZ ships it.
   - Never `direct_dynamic`: there the process is the Runtime's.
   - Why it stays: the crate has threads outside the SDK's guard, and they were shipped fail-stop.
     Without `abort`, a panic on the registration watcher (`lib.rs:631`) or the wallet's bring-up

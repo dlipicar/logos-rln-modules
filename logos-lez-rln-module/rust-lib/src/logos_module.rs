@@ -1550,8 +1550,18 @@ macro_rules! map_resp {
     };
 }
 
+/// Gives the SDK's panic hook the whole library (MODULE-KIT §6). The crate aborts on a panic
+/// (Cargo.toml), so the hook is the only code that runs for one: from the first call on, no panic
+/// of this library prints its message, on any thread.
+fn quiet_panics() {
+    sdk::panic::reinstall_panic_hook(sdk::panic::HookScope::WholeLibrary);
+}
+
 impl ConfinedProvider for LezRlnAdapter {
     fn init(init: ConfinedModuleInit, config: Configuration) -> Result<Self, Failure> {
+        // First, so that the crate's start prints no panic's message either; again after it,
+        // which could install a hook of its own.
+        quiet_panics();
         let Some(state_dir) = init.state_dir else {
             return Err(Failure::module("lez_rln_module needs a state directory"));
         };
@@ -1599,7 +1609,10 @@ impl ConfinedProvider for LezRlnAdapter {
                 let _ = tx.send(());
             })
             .map_err(|e| Failure::module(format!("lez_rln_module: failed to spawn ready thread: {e}")))?;
-        if rx.recv_timeout(Duration::from_millis(READY_TIMEOUT_MS)).is_err() {
+        let started = rx.recv_timeout(Duration::from_millis(READY_TIMEOUT_MS));
+        // After the wait, and before its result is looked at (MODULE-KIT §6).
+        quiet_panics();
+        if started.is_err() {
             return Err(Failure::module(format!(
                 "lez_rln_module: the crate's on_context_ready did not return within {READY_TIMEOUT_MS} ms"
             )));
@@ -1844,3 +1857,43 @@ mod home_tests;
 mod payer_tests;
 #[cfg(test)]
 mod reply_tests;
+
+#[cfg(test)]
+mod panic_tests {
+    /// What the planted panic says. It must not reach standard error.
+    const TOKEN: &str = "planted-5c2e91";
+    const PROBE: &str = "LCN_MODULE_PANIC_PROBE";
+
+    /// The panic is on a thread the SDK does not know, as the library's own are. Each probe runs in
+    /// a child process, without output capture, and its standard error is read.
+    fn stderr_of(probe: &str) -> String {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "logos_module::panic_tests::a_panic_prints_no_message"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(PROBE, probe)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    }
+
+    #[test]
+    fn a_panic_prints_no_message() {
+        match std::env::var(PROBE).as_deref() {
+            Ok(probe) => {
+                if probe == "init's call" {
+                    super::quiet_panics();
+                }
+                assert!(std::thread::spawn(|| panic!("{TOKEN}")).join().is_err());
+            }
+            Err(_) => {
+                let quiet = stderr_of("init's call");
+                assert!(quiet.contains("(message not printed)"), "{quiet}");
+                assert!(!quiet.contains(TOKEN), "{quiet}");
+                // The control: without the call the message is printed, so the test would see it.
+                assert!(stderr_of("no call").contains(TOKEN));
+            }
+        }
+    }
+}

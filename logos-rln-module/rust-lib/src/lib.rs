@@ -53,7 +53,6 @@ mod ensure;
 mod keychain;
 mod lifecycle;
 mod nullifier_log;
-mod panic_hook;
 mod path_cache;
 mod poller;
 mod proof;
@@ -1088,7 +1087,6 @@ static LIFECYCLE: Mutex<()> = Mutex::new(());
 /// overriding the defaults for that registry.
 fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
     let _lifecycle = LIFECYCLE.lock().unwrap();
-    panic_hook::install_once();
     let cfg: serde_json::Value = if config_json.trim().is_empty() {
         serde_json::json!({})
     } else {
@@ -1644,7 +1642,6 @@ impl LogosRlnModuleImpl {
 
 impl LogosRlnModuleImpl {
     pub(crate) fn on_context_ready(&self, persistence_path: &str) {
-        panic_hook::install_once();
         if persistence_path.is_empty() {
             // No cwd fallback: a keystore in an unknown directory is worse
             // than a hard error at the first keystore op (see README).

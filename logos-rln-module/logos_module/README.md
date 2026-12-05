@@ -149,9 +149,9 @@ case, and the end-to-end run checks it across both modules.
     (`rln-module-host-lost` checks the state and the routes).
   - The wipes owed on a failure path do not run. A core image, where enabled, holds what was in
     memory: the keystore password during the unlock, and the identity secret.
-  - The crate's panic hook prints the payload of any panic to standard error, the SDK's threads'
-    included. That lasts until the SDK can re-install its own hook for the whole library and the
-    pin here is bumped (owed).
+  - No panic prints its message. `init` gives the SDK's panic hook the whole library
+    (`HookScope::WholeLibrary`): a panic on any of the crate's threads writes its location and a
+    fixed text. The crate's own hook, which printed the payload, is gone.
   - Never `direct_dynamic`: there the process is the Runtime's.
   - Why it stays: the crate has threads outside the SDK's guard, and they were shipped fail-stop.
     Their own `catch_unwind` (`poller.rs:62`, `roots.rs:118`, `lib.rs:1204-1220`) never catches
