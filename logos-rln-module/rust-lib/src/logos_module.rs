@@ -1248,21 +1248,38 @@ impl ConfinedProvider for RlnAdapter {
             },
         ));
 
-        // Both lanes use DestroyPolicy::Detach (declared exception, stepSDK-plan §3.3).
-        let fast_lane = init.services.add_lane(LaneConfig {
-            name: "rln-fast".into(),
-            workers: FAST_WORKERS,
-            queue_bound: 256,
-            on_full: FullQueuePolicy::Wait,
-            on_destroy: DestroyPolicy::Detach,
-        });
-        let general_lane = init.services.add_lane(LaneConfig {
-            name: "rln-general".into(),
-            workers: GENERAL_WORKERS,
-            queue_bound: 256,
-            on_full: FullQueuePolicy::Wait,
-            on_destroy: DestroyPolicy::Detach,
-        });
+        // Both lanes use DestroyPolicy::Detach (declared exception, stepSDK-plan §3.3). When one
+        // does not start, the SDK joins those that did, and init undoes what it set up above, as
+        // on a timeout below.
+        let lanes = init
+            .services
+            .add_lane(LaneConfig {
+                name: "rln-fast".into(),
+                workers: FAST_WORKERS,
+                queue_bound: 256,
+                on_full: FullQueuePolicy::Wait,
+                on_destroy: DestroyPolicy::Detach,
+            })
+            .and_then(|fast| {
+                let general = init.services.add_lane(LaneConfig {
+                    name: "rln-general".into(),
+                    workers: GENERAL_WORKERS,
+                    queue_bound: 256,
+                    on_full: FullQueuePolicy::Wait,
+                    on_destroy: DestroyPolicy::Detach,
+                })?;
+                Ok((fast, general))
+            });
+        let (fast_lane, general_lane) = match lanes {
+            Ok(lanes) => lanes,
+            Err(failure) => {
+                CLOSED.store(true, Ordering::SeqCst);
+                *EVENT_SERVICES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LEZ_DISPATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                route_set.close();
+                return Err(failure);
+            }
+        };
 
         let imp = Arc::new(crate::LogosRlnModuleImpl::default());
         let imp_ready = Arc::clone(&imp);

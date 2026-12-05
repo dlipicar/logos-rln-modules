@@ -1261,12 +1261,12 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_4__: *mut t__::C::logos_rln_Generate_proof_response_t = unsafe { *params[4].cast::<*mut t__::C::logos_rln_Generate_proof_response_t>() };
                 if out_4__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.push((sdk__::cbor::Value::text("signal_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[3].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.push((sdk__::cbor::Value::text("timestamp"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(4);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.entry("signal_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[3].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.entry("timestamp", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1301,11 +1301,11 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_3__: *mut t__::C::logos_rln_Get_epoch_quota_response_t = unsafe { *params[3].cast::<*mut t__::C::logos_rln_Get_epoch_quota_response_t>() };
                 if out_3__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[2].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.push((sdk__::cbor::Value::text("timestamp"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(3);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[2].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.entry("timestamp", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1340,10 +1340,10 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_2__: *mut t__::C::logos_rln_Get_membership_state_response_t = unsafe { *params[2].cast::<*mut t__::C::logos_rln_Get_membership_state_response_t>() };
                 if out_2__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(2);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1378,9 +1378,9 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_1__: *mut t__::C::logos_rln_Get_memberships_response_t = unsafe { *params[1].cast::<*mut t__::C::logos_rln_Get_memberships_response_t>() };
                 if out_1__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(1);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1415,10 +1415,10 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_2__: *mut t__::C::logos_rln_Get_merkle_proof_response_t = unsafe { *params[2].cast::<*mut t__::C::logos_rln_Get_merkle_proof_response_t>() };
                 if out_2__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: i64 = unsafe { *params[0].cast::<i64>() }; entries__.push((sdk__::cbor::Value::text("leaf_index"), sdk__::convert::in_signed(val__)));
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(2);
+                    let val__: i64 = unsafe { *params[0].cast::<i64>() }; entries__.entry("leaf_index", sdk__::convert::in_signed(val__));
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1453,10 +1453,10 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_2__: *mut t__::C::logos_rln_Get_registry_parameters_response_t = unsafe { *params[2].cast::<*mut t__::C::logos_rln_Get_registry_parameters_response_t>() };
                 if out_2__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(2);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1491,9 +1491,9 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_1__: *mut t__::C::logos_rln_Get_valid_roots_response_t = unsafe { *params[1].cast::<*mut t__::C::logos_rln_Get_valid_roots_response_t>() };
                 if out_1__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(1);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1563,11 +1563,11 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_3__: *mut t__::C::logos_rln_Register_membership_response_t = unsafe { *params[3].cast::<*mut t__::C::logos_rln_Register_membership_response_t>() };
                 if out_3__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.push((sdk__::cbor::Value::text("options_json"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(3);
+                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.entry("options_json", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1637,11 +1637,11 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_3__: *mut t__::C::logos_rln_Select_membership_response_t = unsafe { *params[3].cast::<*mut t__::C::logos_rln_Select_membership_response_t>() };
                 if out_3__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_tstr_size_0_4096_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_4096_t>() }; entries__.push((sdk__::cbor::Value::text("selector_json"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(3);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_tstr_size_0_4096_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_4096_t>() }; entries__.entry("selector_json", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1676,9 +1676,9 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_1__: *mut t__::C::logos_rln_Unlock_keystore_response_t = unsafe { *params[1].cast::<*mut t__::C::logos_rln_Unlock_keystore_response_t>() };
                 if out_1__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_tstr_size_0_1024_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_1024_t>() }; entries__.push((sdk__::cbor::Value::text("password"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(1);
+                    let val__: t__::C::logos_tstr_size_0_1024_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_1024_t>() }; entries__.entry("password", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1748,13 +1748,13 @@ impl<M: Provider> sdk__::provider::SharedRuntime for Runtime<M> {
                 let out_5__: *mut t__::C::logos_rln_Validate_proof_response_t = unsafe { *params[5].cast::<*mut t__::C::logos_rln_Validate_proof_response_t>() };
                 if out_5__.is_null() { return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter"); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.push((sdk__::cbor::Value::text("proof_json"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[3].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.push((sdk__::cbor::Value::text("signal_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[4].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.push((sdk__::cbor::Value::text("timestamp"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(5);
+                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.entry("proof_json", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[3].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.entry("signal_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[4].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.entry("timestamp", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1809,88 +1809,89 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
     fn destroy(&self) { self.0.destroy(); }
 
     fn dispatch_async(self: ::std::rc::Rc<Self>, method: ::std::string::String, params: ::std::vec::Vec<u8>, inv: sdk__::async_provider::Invocation) -> ::std::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = ::core::result::Result<(::std::vec::Vec<u8>, bool), sdk__::failure::Failure>> + 'static>> {
+        let params = sdk__::wipe::Sensitive::new(params);
         ::std::boxed::Box::pin(async move {
             match method.as_str() {
                 "generate_proof" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GenerateProofRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GenerateProofRequest>(params.expose(), false)?;
                     let resp__ = M::generate_proof(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GenerateProofResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "get_epoch_quota" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GetEpochQuotaRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GetEpochQuotaRequest>(params.expose(), false)?;
                     let resp__ = M::get_epoch_quota(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GetEpochQuotaResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "get_membership_state" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GetMembershipStateRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GetMembershipStateRequest>(params.expose(), false)?;
                     let resp__ = M::get_membership_state(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GetMembershipStateResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "get_memberships" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GetMembershipsRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GetMembershipsRequest>(params.expose(), false)?;
                     let resp__ = M::get_memberships(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GetMembershipsResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "get_merkle_proof" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GetMerkleProofRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GetMerkleProofRequest>(params.expose(), false)?;
                     let resp__ = M::get_merkle_proof(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GetMerkleProofResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "get_registry_parameters" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GetRegistryParametersRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GetRegistryParametersRequest>(params.expose(), false)?;
                     let resp__ = M::get_registry_parameters(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GetRegistryParametersResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "get_valid_roots" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::GetValidRootsRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::GetValidRootsRequest>(params.expose(), false)?;
                     let resp__ = M::get_valid_roots(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::GetValidRootsResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "lock_keystore" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::LockKeystoreRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::LockKeystoreRequest>(params.expose(), false)?;
                     let resp__ = M::lock_keystore(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::LockKeystoreResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "register_membership" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::RegisterMembershipRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::RegisterMembershipRequest>(params.expose(), false)?;
                     let resp__ = M::register_membership(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::RegisterMembershipResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "remember_keystore_password" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::RememberKeystorePasswordRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::RememberKeystorePasswordRequest>(params.expose(), false)?;
                     let resp__ = M::remember_keystore_password(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::RememberKeystorePasswordResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "select_membership" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::SelectMembershipRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::SelectMembershipRequest>(params.expose(), false)?;
                     let resp__ = M::select_membership(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::SelectMembershipResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "unlock_keystore" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::UnlockKeystoreRequest>(&params, true)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::UnlockKeystoreRequest>(params.expose(), true)?;
                     let resp__ = M::unlock_keystore(::std::rc::Rc::clone(&self.0), inv, sdk__::wipe::Sensitive::new(req__)).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::UnlockKeystoreResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
                 }
                 "unlock_keystore_auto" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::UnlockKeystoreAutoRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::UnlockKeystoreAutoRequest>(params.expose(), false)?;
                     let resp__ = M::unlock_keystore_auto(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::UnlockKeystoreAutoResponse>(resp__.expose(), true)?;
                     ::core::result::Result::Ok((bytes__, true))
                 }
                 "validate_proof" => {
-                    let req__ = sdk__::provider::decode_request::<t__::rln::ValidateProofRequest>(&params, false)?;
+                    let req__ = sdk__::provider::decode_request::<t__::rln::ValidateProofRequest>(params.expose(), false)?;
                     let resp__ = M::validate_proof(::std::rc::Rc::clone(&self.0), inv, req__).await?;
                     let bytes__ = sdk__::provider::encode_checked_response::<t__::rln::ValidateProofResponse>(&resp__, false)?;
                     ::core::result::Result::Ok((bytes__, false))
@@ -1906,12 +1907,12 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_4__: *mut t__::C::logos_rln_Generate_proof_response_t = unsafe { *params[4].cast::<*mut t__::C::logos_rln_Generate_proof_response_t>() };
                 if out_4__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.push((sdk__::cbor::Value::text("signal_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[3].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.push((sdk__::cbor::Value::text("timestamp"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(4);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.entry("signal_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[3].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.entry("timestamp", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1924,6 +1925,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_4_addr__ = out_4__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::generate_proof(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1942,6 +1944,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_4_addr__ as *mut t__::C::logos_rln_Generate_proof_response_t) = loc_4__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -1951,11 +1954,11 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_3__: *mut t__::C::logos_rln_Get_epoch_quota_response_t = unsafe { *params[3].cast::<*mut t__::C::logos_rln_Get_epoch_quota_response_t>() };
                 if out_3__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[2].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.push((sdk__::cbor::Value::text("timestamp"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(3);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[2].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.entry("timestamp", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1968,6 +1971,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_3_addr__ = out_3__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::get_epoch_quota(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -1986,6 +1990,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_3_addr__ as *mut t__::C::logos_rln_Get_epoch_quota_response_t) = loc_3__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -1995,10 +2000,10 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_2__: *mut t__::C::logos_rln_Get_membership_state_response_t = unsafe { *params[2].cast::<*mut t__::C::logos_rln_Get_membership_state_response_t>() };
                 if out_2__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(2);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2011,6 +2016,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_2_addr__ = out_2__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::get_membership_state(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2029,6 +2035,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_2_addr__ as *mut t__::C::logos_rln_Get_membership_state_response_t) = loc_2__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2038,9 +2045,9 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_1__: *mut t__::C::logos_rln_Get_memberships_response_t = unsafe { *params[1].cast::<*mut t__::C::logos_rln_Get_memberships_response_t>() };
                 if out_1__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(1);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2053,6 +2060,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_1_addr__ = out_1__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::get_memberships(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2071,6 +2079,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_1_addr__ as *mut t__::C::logos_rln_Get_memberships_response_t) = loc_1__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2080,10 +2089,10 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_2__: *mut t__::C::logos_rln_Get_merkle_proof_response_t = unsafe { *params[2].cast::<*mut t__::C::logos_rln_Get_merkle_proof_response_t>() };
                 if out_2__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: i64 = unsafe { *params[0].cast::<i64>() }; entries__.push((sdk__::cbor::Value::text("leaf_index"), sdk__::convert::in_signed(val__)));
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(2);
+                    let val__: i64 = unsafe { *params[0].cast::<i64>() }; entries__.entry("leaf_index", sdk__::convert::in_signed(val__));
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2096,6 +2105,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_2_addr__ = out_2__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::get_merkle_proof(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2114,6 +2124,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_2_addr__ as *mut t__::C::logos_rln_Get_merkle_proof_response_t) = loc_2__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2123,10 +2134,10 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_2__: *mut t__::C::logos_rln_Get_registry_parameters_response_t = unsafe { *params[2].cast::<*mut t__::C::logos_rln_Get_registry_parameters_response_t>() };
                 if out_2__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(2);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2139,6 +2150,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_2_addr__ = out_2__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::get_registry_parameters(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2157,6 +2169,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_2_addr__ as *mut t__::C::logos_rln_Get_registry_parameters_response_t) = loc_2__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2166,9 +2179,9 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_1__: *mut t__::C::logos_rln_Get_valid_roots_response_t = unsafe { *params[1].cast::<*mut t__::C::logos_rln_Get_valid_roots_response_t>() };
                 if out_1__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(1);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2181,6 +2194,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_1_addr__ = out_1__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::get_valid_roots(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2199,6 +2213,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_1_addr__ as *mut t__::C::logos_rln_Get_valid_roots_response_t) = loc_1__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2221,6 +2236,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_0_addr__ = out_0__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::lock_keystore(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2239,6 +2255,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_0_addr__ as *mut t__::C::logos_rln_Lock_keystore_response_t) = loc_0__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2248,11 +2265,11 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_3__: *mut t__::C::logos_rln_Register_membership_response_t = unsafe { *params[3].cast::<*mut t__::C::logos_rln_Register_membership_response_t>() };
                 if out_3__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.push((sdk__::cbor::Value::text("options_json"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(3);
+                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.entry("options_json", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2265,6 +2282,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_3_addr__ = out_3__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::register_membership(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2283,6 +2301,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_3_addr__ as *mut t__::C::logos_rln_Register_membership_response_t) = loc_3__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2305,6 +2324,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_0_addr__ = out_0__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::remember_keystore_password(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2323,6 +2343,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_0_addr__ as *mut t__::C::logos_rln_Remember_keystore_password_response_t) = loc_0__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2332,11 +2353,11 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_3__: *mut t__::C::logos_rln_Select_membership_response_t = unsafe { *params[3].cast::<*mut t__::C::logos_rln_Select_membership_response_t>() };
                 if out_3__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_tstr_size_0_4096_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_4096_t>() }; entries__.push((sdk__::cbor::Value::text("selector_json"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(3);
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[0].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[1].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_tstr_size_0_4096_t = unsafe { *params[2].cast::<t__::C::logos_tstr_size_0_4096_t>() }; entries__.entry("selector_json", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2349,6 +2370,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_3_addr__ = out_3__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::select_membership(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2367,6 +2389,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_3_addr__ as *mut t__::C::logos_rln_Select_membership_response_t) = loc_3__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2376,9 +2399,9 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_1__: *mut t__::C::logos_rln_Unlock_keystore_response_t = unsafe { *params[1].cast::<*mut t__::C::logos_rln_Unlock_keystore_response_t>() };
                 if out_1__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_tstr_size_0_1024_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_1024_t>() }; entries__.push((sdk__::cbor::Value::text("password"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(1);
+                    let val__: t__::C::logos_tstr_size_0_1024_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_1024_t>() }; entries__.entry("password", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2390,9 +2413,11 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 };
                 let owner_addr__ = response_owner as usize;
                 let out_1_addr__ = out_1__ as usize;
+                let req__ = sdk__::wipe::Sensitive::new(req__);
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
-                let resp__ = match M::unlock_keystore(m__, inv, sdk__::wipe::Sensitive::new(req__)).await {
+                let resp__ = match M::unlock_keystore(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
                     ::core::result::Result::Err(f__) => return sdk__::diag::failure_result(&f__),
                 };
@@ -2409,6 +2434,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_1_addr__ as *mut t__::C::logos_rln_Unlock_keystore_response_t) = loc_1__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2431,6 +2457,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_0_addr__ = out_0__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::unlock_keystore_auto(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2449,6 +2476,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_0_addr__ as *mut t__::C::logos_rln_Unlock_keystore_auto_response_t) = loc_0__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()
@@ -2458,13 +2486,13 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let out_5__: *mut t__::C::logos_rln_Validate_proof_response_t = unsafe { *params[5].cast::<*mut t__::C::logos_rln_Validate_proof_response_t>() };
                 if out_5__.is_null() { return ::std::boxed::Box::pin(async { sdk__::diag::fail(sdk__::failure::ErrorCode::Module, "null output parameter") }); }
                 let req_res__: ::core::result::Result<sdk__::cbor::Value, ::std::string::String> = (|| -> ::core::result::Result<sdk__::cbor::Value, ::std::string::String> {
-                    let mut entries__ = ::std::vec::Vec::new();
-                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.push((sdk__::cbor::Value::text("proof_json"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.push((sdk__::cbor::Value::text("registry_id"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.push((sdk__::cbor::Value::text("rln_identifier_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[3].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.push((sdk__::cbor::Value::text("signal_hex"), unsafe { sdk__::arena::in_text(val__)? }));
-                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[4].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.push((sdk__::cbor::Value::text("timestamp"), unsafe { sdk__::arena::in_text(val__)? }));
-                    ::core::result::Result::Ok(sdk__::cbor::Value::Map(entries__))
+                    let mut entries__ = sdk__::convert::PartialMap::new(5);
+                    let val__: t__::C::logos_tstr_size_0_16384_t = unsafe { *params[0].cast::<t__::C::logos_tstr_size_0_16384_t>() }; entries__.entry("proof_json", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Registry_id_t = unsafe { *params[1].cast::<t__::C::logos_rln_Registry_id_t>() }; entries__.entry("registry_id", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Rln_identifier_t = unsafe { *params[2].cast::<t__::C::logos_rln_Rln_identifier_t>() }; entries__.entry("rln_identifier_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_tstr_size_0_2097152_t = unsafe { *params[3].cast::<t__::C::logos_tstr_size_0_2097152_t>() }; entries__.entry("signal_hex", unsafe { sdk__::arena::in_text(val__)? });
+                    let val__: t__::C::logos_rln_Timestamp_t = unsafe { *params[4].cast::<t__::C::logos_rln_Timestamp_t>() }; entries__.entry("timestamp", unsafe { sdk__::arena::in_text(val__)? });
+                    ::core::result::Result::Ok(entries__.finish())
                 })();
                 let mut req_val__ = match req_res__ {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2477,6 +2505,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 let owner_addr__ = response_owner as usize;
                 let out_5_addr__ = out_5__ as usize;
                 let m__ = ::std::rc::Rc::clone(&self.0);
+                let live__ = inv.clone();
                 ::std::boxed::Box::pin(async move {
                 let resp__ = match M::validate_proof(m__, inv, req__).await {
                     ::core::result::Result::Ok(v__) => v__,
@@ -2495,6 +2524,7 @@ impl<M: ConfinedProvider> sdk__::async_provider::ConfinedRuntime for ConfinedRun
                 if let ::core::result::Result::Err(e__) = out_res__ {
                     return sdk__::diag::fail(sdk__::failure::ErrorCode::Module, &e__);
                 }
+                if let ::core::result::Result::Err(f__) = live__.check_instance() { return sdk__::diag::failure_result(&f__); }
                 unsafe { *(out_5_addr__ as *mut t__::C::logos_rln_Validate_proof_response_t) = loc_5__; }
                 unsafe { *(owner_addr__ as *mut sdk__::abi::LogosResponseOwner) = arena__.into_owner(); }
                 sdk__::diag::ok_result()

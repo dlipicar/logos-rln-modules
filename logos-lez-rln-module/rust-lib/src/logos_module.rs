@@ -1581,14 +1581,14 @@ impl ConfinedProvider for LezRlnAdapter {
             queue_bound: LANE_QUEUE_BOUND,
             on_full: FullQueuePolicy::Wait,
             on_destroy: DestroyPolicy::Join,
-        });
+        })?;
         let general_lane = init.services.add_lane(LaneConfig {
             name: "general".into(),
             workers: GENERAL_WORKERS,
             queue_bound: LANE_QUEUE_BOUND,
             on_full: FullQueuePolicy::Wait,
             on_destroy: DestroyPolicy::Detach,
-        });
+        })?;
 
         let (tx, rx) = mpsc::channel::<()>();
         let ready_dir = state_dir;

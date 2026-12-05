@@ -231,7 +231,8 @@ let
   '';
 
   # The Runtime's side of a panic: a real logosd, and the module's host ended with SIGABRT.
-  # logosd is the one logos-sdk-rust's own hosted check uses, by the same lock.
+  # logosd is this flake's logosd-nim, which logos-sdk-rust's input follows: the daemon lcn-node
+  # runs, over the same common, sdk-nim and core.
   logosd = logosSdkRust.inputs.logosd-nim.packages.${system};
   hostLost = pkgs.runCommand "lez-rln-module-host-lost" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     set -euo pipefail

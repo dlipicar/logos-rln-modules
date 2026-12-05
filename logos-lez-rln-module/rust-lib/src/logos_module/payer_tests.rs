@@ -148,7 +148,7 @@ impl Rig {
             on_full: FullQueuePolicy::Wait,
             on_destroy: DestroyPolicy::Detach,
         };
-        let lane = LanePool::new(config, fail_state, None);
+        let lane = LanePool::new(config, fail_state, None).unwrap();
         let fake = SharedFake::default();
         let (l, calls) = (Arc::clone(&lane), calls_of(&fake));
         exec.run_sync(move || {
