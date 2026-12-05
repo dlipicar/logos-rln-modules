@@ -1186,8 +1186,7 @@ fn quiet_panics() {
 
 impl ConfinedProvider for RlnAdapter {
     fn init(init: ConfinedModuleInit, config: Configuration) -> Result<Self, Failure> {
-        // First, so that the crate's start prints no panic's message either; again after it,
-        // which could install a hook of its own.
+        // Call 1 of 2: before the crate's start, which runs on the ready thread during the wait.
         quiet_panics();
         let Some(state_dir_str) = init.state_dir.clone() else {
             return Err(Failure::module("rln_module needs a state directory"));
@@ -1307,7 +1306,7 @@ impl ConfinedProvider for RlnAdapter {
             .map_err(|e| Failure::module(format!("rln_module: spawn ready thread: {e}")))?;
 
         let started = rx.recv_timeout(Duration::from_millis(READY_TIMEOUT_MS));
-        // After the wait, and before its result is looked at (MODULE-KIT §6).
+        // Call 2 of 2, the kit's place (MODULE-KIT §6): after the start, which could set a hook.
         quiet_panics();
         let start_text = match started {
             Ok(s) => s,
