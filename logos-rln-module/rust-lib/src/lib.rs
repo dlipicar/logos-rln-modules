@@ -1202,14 +1202,20 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
             std::panic::catch_unwind(|| provider::select_networks(&selection_order))
         {
             eprintln!("membership start: network selection panicked: {payload:?}");
+            #[cfg(panic = "unwind")]
+            logos_module::fail_instance("network selection");
         }
         if warm_roots {
             if let Err(payload) = std::panic::catch_unwind(roots::refresh_all) {
                 eprintln!("membership start: root warm-up panicked: {payload:?}");
+                #[cfg(panic = "unwind")]
+                logos_module::fail_instance("root warm-up");
             }
         }
         if let Err(payload) = std::panic::catch_unwind(poller::refresh_paths) {
             eprintln!("membership start: path warm-up panicked: {payload:?}");
+            #[cfg(panic = "unwind")]
+            logos_module::fail_instance("path warm-up");
         }
         if !provision_registries.is_empty() {
             let run = std::panic::AssertUnwindSafe(|| {
@@ -1217,6 +1223,8 @@ fn start_impl(config_json: &str) -> Result<serde_json::Value, ApiError> {
             });
             if let Err(payload) = std::panic::catch_unwind(run) {
                 eprintln!("membership start: provisioning panicked: {payload:?}");
+                #[cfg(panic = "unwind")]
+                logos_module::fail_instance("provisioning");
             }
         }
     });

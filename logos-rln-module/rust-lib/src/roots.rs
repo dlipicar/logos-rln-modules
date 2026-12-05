@@ -117,6 +117,8 @@ pub(crate) fn run_loop(my_gen: u64) {
         }
         if let Err(payload) = std::panic::catch_unwind(refresh_all) {
             eprintln!("roots refresher: refresh panicked: {payload:?}");
+            #[cfg(panic = "unwind")]
+            crate::logos_module::fail_instance("roots refresher");
         }
     }
 }

@@ -70,5 +70,8 @@
     {
       packages = lib.genAttrs systems (system: (outputsFor system).packages);
       checks = lib.genAttrs systems (system: (outputsFor system).checks);
+      # Phones (mobile plan M2.3): `test-android` on x86_64 Linux; `build-ios-rln-module` and
+      # `test-ios` on a Mac with Xcode.
+      apps = lib.genAttrs systems (system: (outputsFor system).apps);
     };
 }

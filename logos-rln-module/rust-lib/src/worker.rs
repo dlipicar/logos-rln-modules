@@ -172,6 +172,13 @@ fn spawn_into(
     let handle = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            // Where panics unwind (a phone's `mobile` profile), one that escapes the body fails the
+            // instance, and the count and the flag below still run (mobile plan M2.3).
+            #[cfg(panic = "unwind")]
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+                crate::logos_module::fail_instance(name);
+            }
+            #[cfg(not(panic = "unwind"))]
             body();
             {
                 let mut sup = crate::lock(&SUP);
@@ -453,5 +460,45 @@ mod tests {
         assert_eq!(live_worker_count(), 3);
         stop();
         reset_for_test();
+    }
+}
+
+/// Mobile plan M2.3, Fable's condition 1: where panics unwind, a panic that escapes a worker's body
+/// fails the instance, and the worker's end still runs. A child process each, so the supervisor and
+/// the failure state are its own.
+#[cfg(all(test, panic = "unwind"))]
+mod panic_tests {
+    use super::*;
+    use logos_sdk::panic::FailState;
+
+    const PROBE: &str = "LCN_RLN_WORKER_PANIC_PROBE";
+
+    #[test]
+    fn a_worker_panic_fails_the_instance() {
+        if std::env::var_os(PROBE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "worker::panic_tests::a_worker_panic_fails_the_instance"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            let all = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{all}");
+            assert!(all.contains("1 passed"), "{all}");
+            return;
+        }
+        let state = Arc::new(FailState::new());
+        assert!(crate::logos_module::FAIL_STATE.set(Arc::clone(&state)).is_ok());
+        let gen = {
+            let mut sup = crate::lock(&SUP);
+            sup.running += 1;
+            sup.generation
+        };
+        let (handle, done) = spawn_into("rln-planted", gen, || panic!("planted"));
+        // The panic is caught inside the thread, so it ends as any worker does.
+        assert!(handle.join().is_ok());
+        assert!(done.load(Ordering::SeqCst));
+        assert_eq!(live_worker_count(), 0);
+        assert_eq!(state.reason(), Some("panic in `rln-planted`"));
     }
 }

@@ -61,6 +61,8 @@ pub(crate) fn run_loop(my_gen: u64) {
         let refresh = tick_no.is_multiple_of(REFRESH_EVERY);
         if let Err(payload) = std::panic::catch_unwind(|| tick(refresh)) {
             eprintln!("membership poller: tick panicked: {payload:?}");
+            #[cfg(panic = "unwind")]
+            crate::logos_module::fail_instance("membership poller");
         }
     }
 }

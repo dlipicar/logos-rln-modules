@@ -36,7 +36,9 @@ fn every_call_enters_the_crate_once() {
     let (signal, at) = (("signal_hex", "aa"), now());
     let at = ("timestamp", at.as_str());
     let proofs = [0, 1].map(|id| {
-        let v = m.scoped("generate_proof", &[signal, at]).value()["value"].clone();
+        let v = measured(&format!("generate_proof {id}"), || {
+            m.scoped("generate_proof", &[signal, at]).value()["value"].clone()
+        });
         assert_eq!(v["message_id"], id);
         v
     });

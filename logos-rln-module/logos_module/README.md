@@ -25,7 +25,8 @@ over a route.
   `log`. `_init` gives them to the crate's `start` and fails, rather than starting without it,
   when the crate cannot read a configured registry id.
 - **Placement:** `hosted_dynamic`, in a process of its own. One instance per process lifetime: the
-  crate's state is process-wide, and its `stop()` detaches workers.
+  crate's state is process-wide, and its `stop()` detaches workers. On a phone the process is the
+  app's ([On phones](#on-phones)).
 
 ## How it is built
 
@@ -52,6 +53,11 @@ nix build 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos
 |---|---|
 | `rln-module` (default) | `lib/liblogos_rln_module.{dylib,so}`, the contract, the configuration schema and its declaration (`configuration-declaration.cbor`) |
 | `rln-crate` | the crate's library; its tests run in the build |
+| `rln-module-android-{x86_64,arm64}` (x86_64 Linux) | a phone's library, `lib/liblogos_rln_module.so` with `build.log`, `panic.txt` and `audit.txt` ([On phones](#on-phones)) |
+| `rln-module-android-{x86_64,arm64}-tests` (x86_64 Linux) | the crate's tests built for that phone target |
+| `apps.test-android` (x86_64 Linux) | runs the crate's x86_64 tests on an API 35 Android emulator |
+| `apps.build-ios-rln-module` (aarch64 Darwin) | builds and audits `liblogos_rln_module.dylib` for iOS arm64 device and simulator with Xcode |
+| `apps.test-ios` (aarch64 Darwin) | runs the crate's simulator tests on an iOS simulator |
 
 ## Configuration and the state directory
 
@@ -141,8 +147,9 @@ case, and the end-to-end run checks it across both modules.
 
 ## Limits
 
-- **A panic ends the host process.** The crate keeps `[profile.release] panic = "abort"`, as
-  upstream ships it, so the process ends with SIGABRT.
+- **On the desktop, a panic ends the host process.** The crate keeps `[profile.release] panic =
+  "abort"`, as upstream ships it, so the process ends with SIGABRT. A phone's build unwinds
+  instead ([On phones](#on-phones)).
   - No `MODULE_ERROR` answer, no `report_failure`, no `_destroy` and no SDK teardown follow. A
     caller gets what the Runtime gives for a lost host process, the instance turns `error`, its
     routes fail, and it is restarted only as the configured policy says
@@ -228,6 +235,34 @@ build users. The crate's own tests only read the keychain, for an item that is n
     `_destroy`. On macOS they too run only as a Nix build user.
 
 The suites `tests/test_impl_*` tested the Nim module's procedures and do not run any more.
+
+## On phones
+
+`rln_module` is built for mobile targets (Android `x86_64` and `arm64`, API 33 floor; iOS `arm64`
+device and simulator, iOS 15.0 floor) for the M2 demo app only. Mobile is not a supported platform
+for `rln_module` (DECISIONS D5, G103), and delivery on mobile runs without RLN.
+
+- **No registry on mobile.** `rln_module` reaches its chain only through `lez_rln_module`, which is
+  not available on phones. Without configured registries the keystore works and `validate_proof`
+  answers `not_ready`.
+- **No keychain backend.** The macOS keychain path is compiled only under `cfg(target_os = "macos")`,
+  so on Android and iOS `remember_keystore_password` answers `keychain_unavailable` and no
+  `/usr/bin/security` subprocess exists.
+- **Direct placement in the app's process (`mobile` profile).** On a phone there is no Module Host
+  process, so the library is linked into the app and registered `direct_static`. Because the process
+  is the app's, phone builds use the `mobile` Cargo profile (inherits `release`, `panic = "unwind"`,
+  verified from `rustc --print=cfg`), while desktop builds keep `release` (`panic = "abort"`,
+  DECISIONS G784, G786).
+  - **One instance per process lifetime, and no restart policy.** `RlnAdapter::init`
+    (`rust-lib/src/logos_module.rs`) refuses a second instance in the same process. Once this
+    instance fails, it stays failed until the app process restarts.
+  - **Contained panics fail this instance.** Under `panic = "unwind"`, panics inside calls and at
+    the crate's own background catch sites (`poller.rs`, `roots.rs`, `lib.rs` warm-up, and worker
+    bodies in `worker.rs::spawn_into`) fail this instance via `FailState::fail` and do not print
+    their message (`HookScope::WholeLibrary`).
+  - **Panics that still abort the app process.** Unwinding cannot contain a panic while already
+    unwinding (e.g. inside a `Drop`), a panic that crosses an `extern "C"` boundary outside the
+    SDK's guard, or a failed memory allocation (OOM abort).
 
 ```bash
 nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos-rln-module/logos_module'

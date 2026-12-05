@@ -41,14 +41,26 @@ let
       root
       ;
   };
+  # Phones (mobile plan M2.3): packages and apps of their own; the desktop's are as before.
+  mobile = import ./mobile.nix {
+    inherit
+      system
+      pkgs
+      logosSdkCommon
+      logosSdkRust
+      root
+      ;
+  };
 in
 {
   packages = {
     rln-module = module.package;
     default = module.package;
     rln-crate = crate;
-  };
+  }
+  // mobile.packages;
   checks = module.checks // {
     rln-crate = crate;
   };
+  inherit (mobile) apps;
 }

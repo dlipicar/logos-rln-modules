@@ -752,12 +752,89 @@ impl Drop for Module {
     }
 }
 
-/// This process's threads by name (Linux).
-#[cfg(target_os = "linux")]
+/// This process's threads by name (Linux and Android).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn threads_named(name: &str) -> usize {
     let tasks = std::fs::read_dir("/proc/self/task").unwrap();
     tasks
         .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
         .filter(|comm| comm.trim() == name)
         .count()
+}
+
+/// What this process holds in memory: (resident now, the highest resident so far), in bytes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn resident() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib = |key: &str| -> u64 {
+        let line = status.lines().find(|l| l.starts_with(key)).unwrap();
+        line[key.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().unwrap() * 1024
+    };
+    (kib("VmRSS:"), kib("VmHWM:"))
+}
+
+/// What this process holds in memory: (resident now, the highest resident so far), in bytes.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn resident() -> (u64, u64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [i32; 2],
+        system_time: [i32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(task: u32, flavor: i32, info: *mut MachTaskBasicInfo, count: *mut u32) -> i32;
+    }
+    const MACH_TASK_BASIC_INFO: i32 = 20;
+    let mut info = MachTaskBasicInfo::default();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / 4) as u32;
+    // SAFETY: the task's own port, and a buffer of the size the count gives.
+    let kr = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) };
+    assert_eq!(kr, 0, "task_info");
+    (info.resident_size, info.resident_size_max)
+}
+
+/// Runs `f`, and prints how long it took and the memory it took (mobile plan M2.3: the time and the
+/// peak memory of one proof). The resident size is sampled every millisecond while `f` runs.
+pub fn measured<R>(what: &str, f: impl FnOnce() -> R) -> R {
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let (before, _) = resident();
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut peak = 0;
+            while !done.load(Ordering::SeqCst) {
+                peak = peak.max(resident().0);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            peak
+        })
+    };
+    let start = Instant::now();
+    let r = f();
+    let took = start.elapsed();
+    done.store(true, Ordering::SeqCst);
+    let peak = sampler.join().unwrap().max(resident().0);
+    let (_, process_peak) = resident();
+    // Write directly to stdout so libtest's output capture does not hide the line when test runners
+    // invoke the binary without `--nocapture`.
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stdout(),
+        "M2.3 {what}: {:.1} ms; resident {:.1} MiB before, {:.1} MiB at most while it ran \
+         (+{:.1} MiB); the process's highest so far {:.1} MiB",
+        took.as_secs_f64() * 1000.0,
+        mib(before),
+        mib(peak),
+        mib(peak.saturating_sub(before)),
+        mib(process_peak),
+    );
+    r
 }

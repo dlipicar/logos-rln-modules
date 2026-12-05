@@ -1,0 +1,7 @@
+# The crate's tests on phones (mobile plan M2.3; nix/rust_mobile_tests.py): one verdict per Cargo
+# test target and platform. `logos_rln_module` is the library's own tests; the others are the files
+# under rust-lib/tests/, each one whole rln_module in its process.
+android,ios logos_rln_module run
+android,ios one_dispatch_per_call run
+android,ios destroy_while_waiting_for_funds run
+android,ios destroy_with_a_read_out run

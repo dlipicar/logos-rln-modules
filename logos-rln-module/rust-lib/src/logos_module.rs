@@ -184,6 +184,22 @@ static CLOSED: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static EVENT_SERVICES: Mutex<Option<ConfinedServices>> = Mutex::new(None);
 
+/// The instance's failure state (mobile plan M2.3, Fable's condition 1), for a panic the crate
+/// catches on a thread of its own. Built to abort (the desktop's `release`), the crate catches none.
+#[cfg(panic = "unwind")]
+pub(crate) static FAIL_STATE: std::sync::OnceLock<Arc<sdk::panic::FailState>> =
+    std::sync::OnceLock::new();
+
+/// Fails this instance for a panic the crate caught on one of its threads, `what` naming the work,
+/// as the SDK fails it for one in a call: every later call answers MODULE_ERROR, and the first
+/// failure is reported (MODULE-KIT §6). Before `init` there is no instance to fail.
+#[cfg(panic = "unwind")]
+pub(crate) fn fail_instance(what: &str) {
+    if let Some(state) = FAIL_STATE.get() {
+        let _ = state.fail(sdk::panic::panic_message(what));
+    }
+}
+
 /// Typed emitter for `membership_state_changed`. Called from any crate thread; publishes via
 /// `logos-sdk`'s confined publisher thread (G337). An event after `_destroy` is dropped.
 pub fn emit_membership_state_changed(
@@ -1177,9 +1193,10 @@ macro_rules! rln_resp {
     };
 }
 
-/// Gives the SDK's panic hook the whole library (MODULE-KIT §6). The crate aborts on a panic
-/// (Cargo.toml), so the hook is the only code that runs for one: from the first call on, no panic
-/// of this library prints its message, on any thread.
+/// Gives the SDK's panic hook the whole library (MODULE-KIT §6). On the desktop the crate aborts on
+/// a panic (Cargo.toml's `release`), so the hook is the only code that runs for one; a phone's
+/// `mobile` profile unwinds, and the crate's threads are not the SDK's. Either way, from the first
+/// call on, no panic of this library prints its message, on any thread.
 fn quiet_panics() {
     sdk::panic::reinstall_panic_hook(sdk::panic::HookScope::WholeLibrary);
 }
@@ -1214,6 +1231,8 @@ impl ConfinedProvider for RlnAdapter {
         }
         CLOSED.store(false, Ordering::SeqCst);
         *EVENT_SERVICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(init.services.clone());
+        #[cfg(panic = "unwind")]
+        let _ = FAIL_STATE.set(Arc::clone(init.services.fail_state()));
 
         let route_slot = Arc::new(LezRouteSlot {
             route_set: Arc::clone(&route_set),
