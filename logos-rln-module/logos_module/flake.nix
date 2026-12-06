@@ -25,7 +25,7 @@
       inputs.logos-core-nim.follows = "logos-core-nim";
     };
     logos-sdk-rust = {
-      url = "github:logos-co/logos-sdk-rust/3e10bbaa19e8d82def2f1690e0ab02929846467a";
+      url = "github:logos-co/logos-sdk-rust/d2d9560e07e66a01df5603074b41fe67db8ba013";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
       inputs.logosd-nim.follows = "logosd-nim";
