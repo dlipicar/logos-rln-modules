@@ -2311,16 +2311,16 @@ mod tests {
     fn validate_proof_impl_reconstructs_mix_external_nullifier() {
         let _serial = crate::lock(&TEST_GLOBAL_LOCK);
         nullifier_log::reset_for_test();
-        start_impl(r#"{"epoch_size_sec": 10, "max_epoch_gap": 3}"#).unwrap();
+        start_impl(r#"{"epoch_size_sec": 600, "max_epoch_gap": 3}"#).unwrap();
         let registry = format!("logos:local:{}", "dc".repeat(32));
         let id = [9u8; 32];
         let scope = registry_id::bytes_to_hex(&id);
         let signal = b"mix packet";
         let signal_hex = registry_id::bytes_to_hex(signal);
         let timestamp = now_unix();
-        let epoch = timestamp / 10;
+        let epoch = timestamp / 600;
         let proof = proof::generate_for_test(&[7u8; 32], signal, epoch, &id);
-        roots::set_window_for_test(&registry, vec![proof.root()], timestamp);
+        roots::set_window_for_test(&registry, vec![proof.root()], now_unix());
         let mut wire = proof.to_json();
         wire.as_object_mut().unwrap().remove("external_nullifier");
         let wire = wire.to_string();

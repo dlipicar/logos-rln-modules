@@ -1,31 +1,31 @@
 # rln_module's flake (native Rust SDK cdylib, stepSDK-plan §7.3 Offer 1):
-# logos-rln-module builds directly against `logos-sdk-rust` v0.1.0 (zero Nim runtime, zero
+# logos-rln-module builds directly against `logos-sdk-rust` v0.2.0 (zero Nim runtime, zero
 # Nim kit, zero C shim), reaching `lez_rln_module` over `logos_sdk::consumer::RouteSet` +
 # generated `lez_rln_module_client::Client`.
 {
   description = "rln_module: RLN membership management as a Logos Core module (Rust SDK)";
 
   inputs = {
-    logos-sdk-common.url = "github:logos-co/logos-sdk-common/e701e580de3b497ed4d1d22a11bc7292c000124c";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common/406404b2442c601f495c6908839e8cdb61cf2ad0";
     logos-sdk-nim = {
-      url = "github:logos-co/logos-sdk-nim/ca32af69b9e5ca02d594635117820c82f8b9da66";
+      url = "github:logos-co/logos-sdk-nim/37bd4824371479a70c773d6f338c8cb62cb48574";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     # Core and the daemon only for the host-lost check's logosd (nix/module.nix): the same one
     # lcn-node runs, over this flake's common and sdk-nim.
     logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/v0.5.2";
+      url = "github:logos-co/logos-core-nim/76962c383d7555be708ea2fc34e9b285145c024d";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };
     logosd-nim = {
-      url = "github:logos-co/logosd-nim/01d0ffca3e6590feed0ac67a0f00dc07cc32cc5f";
+      url = "github:logos-co/logosd-nim/404e590af35dd81240d55c31a39b5ac7fb710257";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
       inputs.logos-core-nim.follows = "logos-core-nim";
     };
     logos-sdk-rust = {
-      url = "github:logos-co/logos-sdk-rust/d2d9560e07e66a01df5603074b41fe67db8ba013";
+      url = "github:logos-co/logos-sdk-rust/ef620a72f06394bb8e961db572b609a9fa9bfc70";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
       inputs.logosd-nim.follows = "logosd-nim";

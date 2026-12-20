@@ -69,6 +69,10 @@ rustPlatform.buildRustPackage {
   dontUseCmakeConfigure = true;
   RUSTFLAGS = "-C linker=${cdylibLinker}";
   checkType = "debug";
+  # Keep `panic = "unwind"`, debug assertions, and overflow checks from `dev`, while
+  # optimizing Argon2id (64 MiB x 3 in `lazy_auto_unlock`) and arkworks Groth16 so
+  # `on_context_ready` finishes well within READY_TIMEOUT_MS (10 s) on aarch64-darwin.
+  CARGO_PROFILE_DEV_OPT_LEVEL = "2";
   doCheck = true;
   preCheck = ''
     export HOME=$(mktemp -d)
