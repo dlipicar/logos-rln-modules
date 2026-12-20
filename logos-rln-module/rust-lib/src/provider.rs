@@ -892,6 +892,7 @@ mod tests {
     // to provider_failure — never panic, never wedge.
     #[test]
     fn stubbed_transport_degrades_to_provider_failure() {
+        let _serial = crate::lock(&crate::TEST_GLOBAL_LOCK);
         let registry = registry_id::parse(&format!("logos:local:{}", "ab".repeat(32))).unwrap();
         let provider = provider_for("logos").unwrap();
         assert!(provider.get_membership(&registry, &"11".repeat(32)).is_err());
@@ -929,6 +930,7 @@ mod tests {
     /// `InvalidArgument` here would mean the old gate survived.
     #[test]
     fn register_without_a_funding_option_gets_past_validation() {
+        let _serial = crate::lock(&crate::TEST_GLOBAL_LOCK);
         let registry = registry_id::parse(&format!("logos:local:{}", "ab".repeat(32))).unwrap();
         let provider = provider_for("logos").unwrap();
         let err = provider
@@ -942,6 +944,7 @@ mod tests {
     /// is ignored rather than rejected.
     #[test]
     fn register_ignores_a_stale_funding_option() {
+        let _serial = crate::lock(&crate::TEST_GLOBAL_LOCK);
         let registry = registry_id::parse(&format!("logos:local:{}", "ab".repeat(32))).unwrap();
         let provider = provider_for("logos").unwrap();
         let err = provider
@@ -960,6 +963,7 @@ mod tests {
     /// keys matter did not relax whether the document parses.
     #[test]
     fn register_still_rejects_unparseable_options() {
+        let _serial = crate::lock(&crate::TEST_GLOBAL_LOCK);
         let registry = registry_id::parse(&format!("logos:local:{}", "ab".repeat(32))).unwrap();
         let provider = provider_for("logos").unwrap();
         let err = provider
@@ -1027,6 +1031,7 @@ mod tests {
 
     #[test]
     fn a_remembered_refusal_is_unknown_registry() {
+        let _serial = crate::lock(&crate::TEST_GLOBAL_LOCK);
         let registry =
             registry_id::parse(&format!("logos:gate-refused-test:{}", "ab".repeat(32))).unwrap();
         lock(&NETWORK_GATE)
