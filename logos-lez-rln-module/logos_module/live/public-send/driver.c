@@ -1,15 +1,15 @@
-/* lez_rln_module's public-send test: the test's own wallet, through LEZ's wallet_ffi (the same
+/* lez_rln_module's public-send test: the test's own wallet, through LEZ's core_ffi (the same
  * build the module links; public-send.sh checks the store path). LEZ's code makes the key and
  * the account id, as logos-lez-rln's mint_payer does; nothing here derives either.
  *
- *   driver new <home> <sequencer_url>       a wallet with one public account: prints "<hex> <base58>"
+ *   driver new <home> <sequencer_url>       a wallet with one public account: prints "<hex> <base58> <initial_key_hex66>"
  *   driver balance <home> <account hex>     the account's public balance, in decimal
  *   driver send <home> <from hex> <to hex> <amount>
  *                                           a public transfer, signed by <home>'s wallet
  *
  * <home> holds wallet_config.json and storage.json. `new` writes the config in the crate's own
- * shape (wallet.rs:1159), with the 10 M gas limit. The wallet's recovery phrase is freed
- * unprinted. Exit 0 on success; errors go to stderr. [IMPL] */
+ * shape (wallet.rs `wallet_config_json`), with the 10 M gas limit. The wallet's recovery phrase
+ * is freed unprinted. Exit 0 on success; errors go to stderr. [IMPL] */
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -18,7 +18,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#include "wallet_ffi.h"
+#include "core_ffi.h"
 
 typedef unsigned __int128 u128;
 
@@ -94,29 +94,40 @@ static int cmd_new(const char *home, const char *url) {
           "\"sequencers\":[{\"sequencer_addr\":\"%s\"}]}",
           url, url, url);
   fclose(f);
-  FfiCreateWalletOutput w = wallet_ffi_create_new(config_path, storage_path, "");
+  FfiCreateWalletOutput w = wallet_ffi_create_new(config_path, storage_path, "", NULL);
   if (w.mnemonic) {
     memset(w.mnemonic, 0, strlen(w.mnemonic));
-    wallet_ffi_free_string(w.mnemonic);
+    primitives_ffi_free_cstring(w.mnemonic);
   }
   if (!w.wallet) return fail("wallet_ffi_create_new", -1);
   FfiBytes32 id;
-  int rc = wallet_ffi_create_account_public(w.wallet, &id);
-  if (rc != SUCCESS) return fail("wallet_ffi_create_account_public", rc);
+  enum FfiOperationError rc = wallet_ffi_create_account_public(w.wallet, &id);
+  if (rc != FfiOperationError_Success) return fail("wallet_ffi_create_account_public", (int)rc);
   rc = wallet_ffi_save(w.wallet);
-  if (rc != SUCCESS) return fail("wallet_ffi_save", rc);
+  if (rc != FfiOperationError_Success) return fail("wallet_ffi_save", (int)rc);
+  struct FfiSigningKeyState init_key;
+  rc = wallet_ffi_get_public_account_initial_key(w.wallet, &id, &init_key);
+  if (rc != FfiOperationError_Success) {
+    return fail("wallet_ffi_get_public_account_initial_key", (int)rc);
+  }
   char *b58 = wallet_ffi_account_id_to_base58(&id);
   if (!b58) return fail("wallet_ffi_account_id_to_base58", -1);
   print_hex(&id);
-  printf(" %s\n", b58);
-  wallet_ffi_free_string(b58);
+  printf(" %s %02x", b58, (unsigned)init_key.key_type & 0xffU);
+  print_hex(&init_key.key_commitment);
+  putchar('\n');
+  primitives_ffi_free_cstring(b58);
   wallet_ffi_destroy(w.wallet);
   return 0;
 }
 
 static WalletHandle *open_home(void) {
-  WalletHandle *h = wallet_ffi_open(config_path, storage_path);
-  if (!h) fprintf(stderr, "driver: wallet_ffi_open %s failed\n", storage_path);
+  WalletHandle *h = NULL;
+  enum FfiOperationError rc = wallet_ffi_open(config_path, storage_path, NULL, "", &h);
+  if (rc != FfiOperationError_Success || !h) {
+    fprintf(stderr, "driver: wallet_ffi_open %s failed (%d)\n", storage_path, (int)rc);
+    return NULL;
+  }
   return h;
 }
 
@@ -126,8 +137,8 @@ static int cmd_balance(const char *hex) {
   WalletHandle *h = open_home();
   if (!h) return 1;
   uint8_t le[16];
-  int rc = wallet_ffi_get_balance(h, &id, true, &le);
-  if (rc != SUCCESS) return fail("wallet_ffi_get_balance", rc);
+  enum FfiOperationError rc = wallet_ffi_get_balance(h, &id, true, &le);
+  if (rc != FfiOperationError_Success) return fail("wallet_ffi_get_balance", (int)rc);
   print_u128(from_le(le));
   putchar('\n');
   wallet_ffi_destroy(h);
@@ -144,14 +155,15 @@ static int cmd_send(const char *from_hex, const char *to_hex, const char *amount
   uint8_t le[16];
   to_le(amount, le);
   FfiTransferResult r = {0};
-  int rc = wallet_ffi_transfer_public(h, &from, &to, (const uint8_t (*)[16])&le, &r);
-  if (rc != SUCCESS) return fail("wallet_ffi_transfer_public", rc);
+  enum FfiOperationError rc =
+      wallet_ffi_transfer_public(h, &from, &to, (const uint8_t (*)[16])&le, &r);
+  if (rc != FfiOperationError_Success) return fail("wallet_ffi_transfer_public", (int)rc);
   printf("%s %s\n", r.success ? "sent" : "refused", r.tx_hash ? r.tx_hash : "-");
   bool ok = r.success;
   wallet_ffi_free_transfer_result(&r);
   rc = wallet_ffi_save(h);
   wallet_ffi_destroy(h);
-  if (rc != SUCCESS) return fail("wallet_ffi_save", rc);
+  if (rc != FfiOperationError_Success) return fail("wallet_ffi_save", (int)rc);
   return ok ? 0 : 1;
 }
 

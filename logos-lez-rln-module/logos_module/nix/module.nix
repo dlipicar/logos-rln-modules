@@ -9,7 +9,7 @@
   logosSdk,
   logosSdkRust,
   mkCrate,
-  walletFfi,
+  coreFfi,
   libSrc,
   testSrc,
   root,
@@ -38,20 +38,20 @@ let
     echo '--path:"${logosSdk}"' >> nimble.paths
   '';
 
-  stubWallet = pkgs.runCommandCC "lcn-lez-wallet-ffi-stub" { } (
+  stubCore = pkgs.runCommandCC "lcn-lez-core-ffi-stub" { } (
     ''
       mkdir -p $out/lib
     ''
     + (
       if isDarwin then
         ''
-          $CC -O1 -Wall -Werror -dynamiclib -install_name @rpath/libwallet_ffi.dylib \
-            -o $out/lib/libwallet_ffi.dylib ${../stub/wallet_ffi_stub.c}
+          $CC -O1 -Wall -Werror -dynamiclib -install_name @rpath/libcore_ffi.dylib \
+            -o $out/lib/libcore_ffi.dylib ${../stub/wallet_ffi_stub.c}
         ''
       else
         ''
-          $CC -O1 -Wall -Werror -shared -fPIC -Wl,-soname,libwallet_ffi.so \
-            -o $out/lib/libwallet_ffi.so ${../stub/wallet_ffi_stub.c}
+          $CC -O1 -Wall -Werror -shared -fPIC -Wl,-soname,libcore_ffi.so \
+            -o $out/lib/libcore_ffi.so ${../stub/wallet_ffi_stub.c}
         ''
     )
   );
@@ -84,12 +84,12 @@ let
 
   realCrate = mkCrate {
     pname = "lcn-lez-rln-crate-real";
-    wallet = walletFfi;
+    coreFfi = coreFfi;
     doCheck = false;
   };
   stubCrate = mkCrate {
     pname = "lcn-lez-rln-crate";
-    wallet = stubWallet;
+    coreFfi = stubCore;
     doCheck = true;
   };
 
@@ -150,7 +150,7 @@ let
   stubPackage = mkLibrary {
     pname = "lez-rln-module-stub-wallet";
     crate = stubCrate;
-    description = "lez_rln_module (native Rust SDK cdylib) linked with the stub wallet_ffi for contract suites";
+    description = "lez_rln_module (native Rust SDK cdylib) linked with the stub core_ffi for contract suites";
   };
 
   # Unchanged N-5d.4 contract suite, driven against the Rust-SDK shared library.
@@ -227,7 +227,8 @@ let
     set -euo pipefail
     ${logosModuleCheck} ${stubPackage}/lib/${libName} \
       --exports ${stubPackage}/lez_rln_module.${if isDarwin then "exports" else "map"} \
-      --lang rust --placement process --allow-undef-prefix wallet_ffi_ ${floorFlag} 2>&1 | tee $out
+      --lang rust --placement process \
+      --allow-undef-prefix wallet_ffi_ --allow-undef-prefix primitives_ffi_ ${floorFlag} 2>&1 | tee $out
   '';
 
   # The Runtime's side of a panic: a real logosd, and the module's host ended with SIGABRT.
@@ -261,7 +262,7 @@ in
     package
     stubPackage
     stubCrate
-    stubWallet
+    stubCore
     checks
     ;
 }

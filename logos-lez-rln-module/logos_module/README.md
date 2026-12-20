@@ -1,16 +1,20 @@
 # lez_rln_module
 
-logos-lez-rln-module's crate (`liblogos_lez_rln_module` 5.1.0) as a Logos Core module:
-the RLN registry's chain access on LEZ v0.3.1. It reads the registry (roots, Merkle proofs,
+logos-lez-rln-module's crate (`liblogos_lez_rln_module` 6.3.2, upstream `logos-co/logos-rln-lez-module@6690cc60`) as a Logos Core module:
+the RLN registry's chain access on LEZ v0.4.1 (`logos-blockchain/logos-execution-zone@34782113`). It reads the registry (roots, Merkle proofs,
 memberships, bounds), submits the Register transaction, and holds the wallet that pays for it,
 against one LEZ sequencer.
 
 - **Contract:** [`lez_rln_module.cddl`](lez_rln_module.cddl): ten methods, the crate's own, with the
-  same names and arguments. Each answers `{ value: <the crate's JSON text> }` or
+  same names and arguments (frozen contract root `06b28059383fcdde7c2984b945eb73f7639e7e2efe6f7f7055f6ce0fe973b86c`). Each answers `{ value: <the crate's JSON text> }` or
   `{ failure: { code, ? detail } }`. A value is never past its method's size bound (else
   `too-large`), always one JSON document (else `failed`), and `register_member`'s refusals are
-  typed codes. The text's dialect is the one the crate's `.lidl` documents at logos-rln-modules
-  `d9f8b3d5`.
+  typed codes (`unauthorized_payer`, `send_failed`, `treasury_missing`, and session cap refusals
+  map to `failed` with their full error text in `detail`). Under `logos-core-nim`, method-level
+  caller authorization is enforced by `logosd`'s Capability Authority (`[SPEC AUTHORITY]`), while
+  v6.3.2's config PDA, listed registry program/merkle/tree ID, `LEZ_RLN_ALLOWED_PROGRAMS`, and
+  `unauthorized_payer` checks run inside the crate. The text's dialect is the one the crate's
+  `.lidl` documents at upstream `6690cc60`.
 - **Configuration:** [`lez_rln_module_configuration.cddl`](lez_rln_module_configuration.cddl):
   `sequencer_url`, `network`, `log`.
 - **Placement:** `hosted_dynamic`, in a process of its own. One instance per process lifetime:
@@ -33,16 +37,16 @@ nix build 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir=logos
 | Output | What |
 |---|---|
 | `lez-rln-module` (default) | `lib/liblogos_lez_rln_module.{dylib,so}`, the contract, the configuration schema and its declaration (`configuration-declaration.cbor`) |
-| `lez-rln-module-stub-wallet` | the same library linked with the stub `wallet_ffi`, for the contract suites |
-| `lez-rln-crate` | the crate's library with the stub wallet; its tests run in the build |
-| `wallet-ffi`, `lez-sequencer` | LEZ v0.3.1's `wallet_ffi` and its standalone sequencer, from our copy of LEZ's recipe (`nix/lez.nix`) |
+| `lez-rln-module-stub-wallet` | the same library linked with the stub `core_ffi`, for the contract suites |
+| `lez-rln-crate` | the crate's library with the stub `core_ffi`; its tests run in the build |
+| `core-ffi`, `lez-sequencer` | LEZ v0.4.1's `core_ffi` and its standalone sequencer, from our copy of LEZ's recipe (`nix/lez.nix`) |
 
-The library links LEZ's `wallet_ffi` dynamically, loaded through an rpath to the store path it
+The library links LEZ's `core_ffi` dynamically, loaded through an rpath to the store path it
 was linked with.
 
 ## macOS: Apple's Metal Toolchain
 
-A macOS build compiles risc0's Metal kernels into `wallet_ffi` and the sequencer, and needs
+A macOS build compiles risc0's Metal kernels into `core_ffi` and the sequencer, and needs
 Apple's Metal Toolchain, a per-machine Xcode component. It is the one thing the Nix build takes
 from the system (DECISIONS G549). Install it with:
 
@@ -60,12 +64,12 @@ xcodebuild -downloadComponent MetalToolchain
   rebuilds everything above. A red macOS build after an Xcode update is that first.
 - **The builder runs unsandboxed** (`sandbox = false`, the macOS default). No `nix.conf` change is
   needed.
-- **The checks** `lez-rln-module-metal-pin-hashed`, `lez-rln-module-wallet-ffi-ours` and
+- **The checks** `lez-rln-module-metal-pin-hashed`, `lez-rln-module-core-ffi-ours` and
   `lez-rln-module-no-usr-bin` hold the pin to every derivation, check that the library links our
-  `wallet_ffi` and not LEZ's own, and check that no build sees `/usr/bin` beyond `/usr/bin/xcrun`.
+  `core_ffi` and not LEZ's own, and check that no build sees `/usr/bin` beyond `/usr/bin/xcrun`.
 - **The canonical output.** On macOS the same derivation built twice is not the same bytes:
-  `libwallet_ffi.dylib` differs in its `LC_UUID` and the ad-hoc signature over it, and
-  `libwallet_ffi.a` differs in its first member header, which records the build user's group.
+  `libcore_ffi.dylib` differs in its `LC_UUID` and the ad-hoc signature over it, and
+  `libcore_ffi.a` differs in its first member header, which records the build user's group.
   A source build is that builder's own canonical copy. If it is collected and built again, its hashes change, and a
   stored instance that recorded the old hash is refused.
 
@@ -123,7 +127,7 @@ Two things to know about the state directory:
   wallet opens, and tightens any of the home's files with group or other bits to 0600 at every
   start (`payer.json` included).
 - **The wallet's recovery phrase is dropped.** The crate creates the wallet without keeping the
-  phrase `wallet_ffi` returns (`wallet.rs:1040`), so a lost state directory loses the payer's funds.
+  phrase `core_ffi` returns (`wallet.rs`), so a lost state directory loses the payer's funds.
   Fund the payer with only what its registrations need. A backup of the state directory is a
   secret that can spend: keep it as one.
 
@@ -139,19 +143,19 @@ wallet comes up on its own thread at the first start. An unreachable sequencer k
 and retried without end. Every chain-facing method answers `failed` until it is `ready`, after
 waiting up to 30 s for it. `get_fee_state` needs only the sequencer, not the wallet.
 
-## The twelve `wallet_ffi` functions
+## The fourteen `core_ffi` functions
 
-The crate calls twelve of `wallet_ffi`'s 55 exports (`wallet.rs:229-282`), all for public
+The crate calls fourteen `core_ffi` exports (`wallet.rs`, `mod ffi`), all for public
 accounts, none of them a prover:
 
 `wallet_ffi_open`, `wallet_ffi_create_new`, `wallet_ffi_save`, `wallet_ffi_import_public_account`,
 `wallet_ffi_create_account_public`, `wallet_ffi_get_account_public`, `wallet_ffi_free_account_data`,
-`wallet_ffi_get_balance`, `wallet_ffi_send_generic_public_transaction`,
-`wallet_ffi_free_transaction_result`, `wallet_ffi_sync_to_block`,
-`wallet_ffi_get_current_block_height`.
+`wallet_ffi_get_balance`, `wallet_ffi_get_public_account_initial_key`,
+`wallet_ffi_send_generic_public_transaction`, `wallet_ffi_free_transaction_result`,
+`wallet_ffi_sync_to_block`, `wallet_ffi_get_current_block_height`, `primitives_ffi_free_cstring`.
 
-A LEZ bump is reviewed against them. The list is a note, not a check. The stub `wallet_ffi`
-(`stub/wallet_ffi_stub.c`, the crate's own test transport in C) defines the same twelve, and
+A LEZ bump is reviewed against them. The list is a note, not a check. The stub `core_ffi`
+(`stub/wallet_ffi_stub.c`, the crate's own test transport in C) defines the same fourteen, and
 `lez-rln-module-stub-names` checks that.
 
 ## Limits
@@ -166,7 +170,7 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
     memory, the open wallet included.
   - No panic of this library prints its message. `init` gives the SDK's panic hook the whole
     library (`HookScope::WholeLibrary`): a panic on any of its threads writes its location and a
-    fixed text. LEZ's `wallet_ffi` is a library of its own, with its own standard library and
+    fixed text. LEZ's `core_ffi` is a library of its own, with its own standard library and
     hook, and a panic inside it prints its message as LEZ ships it.
   - Never `direct_dynamic`: there the process is the Runtime's.
   - Why it stays: the crate has threads outside the SDK's guard, and they were shipped fail-stop.
@@ -191,12 +195,12 @@ A LEZ bump is reviewed against them. The list is a note, not a check. The stub `
     inside rln_module's 190 s deadline. The bound is on the wait for the turn only: once a call is
     sent, the module does not bound its wait for the send's answer.
   - At most four registrations wait. The next one is answered `failed`, nothing sent.
-  - A `wallet_ffi` error at the submission is answered `failed`, the wallet's error in its
-    detail (G653). The crate answers it `pending`, with `"success":false` in `tx_result`
-    (upstream draft 244). Whether the sequencer saw the transaction is not known, so it still
-    holds the payer like a send, and the registration may still land: confirm it with
-    `get_membership`. A repeat for that identity within the crate's 300 s gets the same
-    `failed`, and sends nothing.
+  - A `core_ffi` error at the submission is answered `failed`, the wallet's error in its
+    detail (G653). Since v6.1.0, a send that `core_ffi` refused before submission returns
+    `{"error":"send_failed: <why>"}` (mapped to `failed`, `Sent::Nothing`); a `pending` reply
+    wrapping `"success":false` in `tx_result` still holds the payer like a send, and the
+    registration may still land: confirm it with `get_membership`. A repeat for that identity
+    within the crate's 300 s gets the same `failed`, and sends nothing.
   - A call for an identity already in flight or waiting shares that call's turn and its answer.
     It is not queued twice.
   - Confirm a registration with `get_membership`, never with the `pending` reply.
@@ -291,8 +295,8 @@ nix flake check 'git+file:///path/to/logos-rln-modules?ref=logos-core-module&dir
 against LEZ's stock sequencer on loopback (`lez-sequencer`). It is not a Nix check: it starts
 processes and listens on a port. The test:
 
-1. checks that the module and the test's driver (`driver.c`, LEZ's `wallet_ffi`) load one
-   `wallet_ffi`, by store path;
+1. checks that the module and the test's driver (`driver.c`, LEZ's `core_ffi`) load one
+   `core_ffi`, by store path;
 2. makes a test account with LEZ's own code;
 3. funds it at genesis in a scratch copy of the sequencer's debug config, with a 1 s block
    (logos-lez-rln `dev.sh`'s two edits; the pinned derivations are not touched), and turns the
@@ -303,9 +307,9 @@ processes and listens on a port. The test:
    (`not_deployed`), `register_member` (`failed`), the unchanged balance and the home's modes;
 5. with the module stopped, sends from the module's own wallet home back to the test account.
 
-Build `driver.c` against the `wallet-ffi` package (`-I$W/include -L$W/lib -lwallet_ffi
--Wl,-rpath,$W/lib`) and `public_send.nim` with the module's `nimble.paths`. Then run:
+Build `driver.c` against the `core-ffi` package (`-I$C/include -L$C/lib -lcore_ffi
+-Wl,-rpath,$C/lib`) and `public_send.nim` with the module's `nimble.paths`. Then run:
 
 ```bash
-LEZ_RLN_MODULE=<lez-rln-module> LEZ_SEQUENCER=<lez-sequencer> LEZ_WALLET_FFI=<wallet-ffi> PUBLIC_SEND_DRIVER=<driver> PUBLIC_SEND_TEST=<public_send> live/public-send/public-send.sh <a new work directory>
+LEZ_RLN_MODULE=<lez-rln-module> LEZ_SEQUENCER=<lez-sequencer> LEZ_CORE_FFI=<core-ffi> PUBLIC_SEND_DRIVER=<driver> PUBLIC_SEND_TEST=<public_send> live/public-send/public-send.sh <a new work directory>
 ```

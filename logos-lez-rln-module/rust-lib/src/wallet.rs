@@ -1,120 +1,91 @@
-//! The wallet this module owns.
-//!
-//! Every registry read and every transaction used to go out over lp to the
-//! `lez_core` module. That module holds exactly one wallet handle per host,
-//! `open` and `create_new` both refuse while one is open, and there is no
-//! close — so whichever app opened first owned the only wallet, and the others
-//! inherited whatever config it was opened with. For this module that is not
-//! untidy but fatal: the gas limit a transaction declares comes from the
-//! wallet's config, a registration costs ~9.1M cycles against a stock default
-//! of 2,000,000, and `lez_core` exposes no way to read the limit back. Losing
-//! that race meant every registration refused with a bare "Incorrect fee".
-//!
-//! So this module links `wallet_ffi` itself and holds a handle of its own.
-//! That is the same prebuilt library `lez_core` links, resolved through
-//! `externalLibInputs` from the LEZ flake — deliberately not the `wallet`
-//! crate compiled here. Compiling it needs a prebuilt rapidsnark, the circuits
-//! tree, a pre-fetched risc0 recursion archive and, on macOS, a Metal
-//! toolchain stub and an unsandboxed build; the LEZ flake supplies all of that
-//! and a module flake cannot.
-//!
-//! The symbols below resolve at the final plugin link, the way the SDK's `lp_*`
-//! calls already do, so `cargo test` links them against the stub at the bottom
-//! of this file instead.
-//!
-//! What the wallet cannot do is pay its own way. A fee is reserved from a
-//! *native* balance; the payer must sign, so the wallet has to hold its key;
-//! and native balance enters an account only at genesis, over the L1 bridge,
-//! or by transfer from something already funded. A wallet created here can
-//! sign but never pay, so a funded key has to be handed in —
-//! `LEZ_RLN_PAYER_KEY` — and `LEZ_RLN_PAYER` names which account to declare.
-//!
-//! Which chain a home talks to is decided once, by `plan_home` at
-//! `on_context_ready` or, when nothing configured one, by the first
-//! `use_network` — the membership module calls it with the reference of its
-//! first registry id, looked up in the built-in table (`networks.rs`). The
-//! choice is recorded in the home's `network.json`, and a home is never
-//! re-pointed afterwards.
-
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::base58;
+use crate::lock;
 use crate::networks;
 use crate::rln_core::bytes_to_hex;
 
-/// An existing wallet home to adopt instead of provisioning one under the
-/// module's persistence dir. This is the variable the LEZ wallet itself reads
-/// and the one the e2e harness and Basecamp already export, so a home staged
-/// by `tools/deployments/stage.sh` — config, storage and the payer's
-/// derivation together — is adopted whole with no extra configuration.
 const HOME_ENV: &str = "LEE_WALLET_HOME_DIR";
 
-/// The sequencer a home we provision ourselves should point at. No default on
-/// purpose: the wallet would otherwise write a config aimed at the public
-/// testnet, and a module silently talking to the wrong chain is worse than one
-/// that refuses to start.
 const SEQUENCER_ENV: &str = "LEZ_RLN_SEQUENCER";
 
-/// A network from the built-in table (`networks.rs`), by CAIP-2 reference.
-/// Alone it provisions a home pointed at that network's sequencer; beside
-/// `LEZ_RLN_SEQUENCER` it only labels the home, so `use_network` can refuse a
-/// registry on another chain.
 const NETWORK_ENV: &str = "LEZ_RLN_NETWORK";
 
-/// The wallet's own config inside a home. Its presence is what makes a home
-/// "configured": this module never rewrites one.
 const CONFIG_FILE: &str = "wallet_config.json";
 
-/// Which network a home was provisioned for, `{"network":s,"source":s}`,
-/// written beside the config whenever the network is known by name. A home
-/// without one was configured by its operator and is not checked.
 const NETWORK_FILE: &str = "network.json";
 
-/// What `wallet_status` says while nothing has told this module which chain
-/// to use.
 const AWAIT_DETAIL: &str = "no network selected — no wallet_config.json, LEZ_RLN_SEQUENCER \
-     unset; liblogos_rln_module.start selects one from its registry ids";
+     unset; rln_module.start selects one from its registry ids";
 
-/// A funded account's private key as 32-byte hex, imported so the wallet can
-/// sign as the fee payer. Not needed when the adopted home already holds a
-/// funded account — a staged deployment wallet does.
 const PAYER_KEY_ENV: &str = "LEZ_RLN_PAYER_KEY";
 
-/// Where a payer this module derived for itself is recorded, inside the wallet
-/// home. Derivation is deterministic from the seed, so re-deriving would hand
-/// back the same account — but only while nothing else has consumed a slot.
-/// Writing the id down makes the payer survive that, and makes it answerable
-/// before the first chain read.
+const PASSWORD_ENV: &str = "LEE_WALLET_PASSWORD";
+
 const PAYER_FILE: &str = "payer.json";
 
-/// How long a handler waits for bring-up before giving up. Consumers already
-/// retry a failed read; blocking a dispatch thread for a whole first sync
-/// would wedge the module under `concurrency:"multi"`.
 const READY_WAIT: Duration = Duration::from_secs(30);
 
-/// The wallet's execution gas limit, for a home we provision. Gas is cycles in
-/// v0.2.5 and a registration costs ~9.1M, so the wallet's own 2,000,000
-/// default refuses one outright. This is the per-transaction ceiling the
-/// sequencer allows; unused gas is refunded, so a cheaper call still pays less.
 pub(crate) const GAS_LIMIT: u64 = 10_000_000;
 
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "core_ffi C-ABI declarations")]
 mod ffi {
-    //! Declarations for the `wallet_ffi` library. `#[allow(unsafe_code)]` is
-    //! scoped to this module, as it is for the generated scaffold and the lp
-    //! test transport: the crate keeps `deny(unsafe_code)` everywhere else.
     use std::ffi::{c_char, c_void};
 
     pub type WalletHandle = c_void;
 
+    // FfiOperationError values, here and in `describe`; src/core_ffi_layout.cpp checks each
+    // against the header, so change both together.
     pub const SUCCESS: i32 = 0;
-    /// `WALLET_NOT_INITIALIZED`, the code the test transport answers with.
+    pub const WALLET_NOT_INITIALIZED: i32 = 5;
+    pub const STORAGE_ERROR: i32 = 7;
+    pub const NETWORK_ERROR: i32 = 8;
+    pub const ACCOUNT_NOT_FOUND: i32 = 10;
+    pub const KEY_NOT_FOUND: i32 = 11;
+    pub const INVALID_ACCOUNT_ID: i32 = 13;
+    pub const PAYER_CANNOT_FUND: i32 = 21;
+    pub const WRONG_PASSWORD: i32 = 25;
+    pub const WOULD_REVERT: i32 = 26;
     #[cfg(test)]
-    pub const NO_WALLET: i32 = 3;
+    pub const NO_WALLET: i32 = WALLET_NOT_INITIALIZED;
+
+    pub fn describe(rc: i32) -> String {
+        let name = match rc {
+            SUCCESS => "success",
+            1 => "null pointer",
+            2 => "invalid utf-8",
+            3 => "invalid argument",
+            4 => "sequencer initialization error",
+            WALLET_NOT_INITIALIZED => "wallet not initialized",
+            6 => "config error",
+            STORAGE_ERROR => "storage error",
+            NETWORK_ERROR => "network error",
+            9 => "query error",
+            ACCOUNT_NOT_FOUND => "account not found",
+            KEY_NOT_FOUND => "key not found",
+            12 => "insufficient funds",
+            INVALID_ACCOUNT_ID => "invalid account id",
+            14 => "runtime error",
+            15 => "password required",
+            16 => "sync error",
+            17 => "serialization error",
+            18 => "invalid type conversion",
+            19 => "invalid key value",
+            20 => "invalid bytecode",
+            PAYER_CANNOT_FUND => "payer cannot fund",
+            22 => "not supported",
+            23 => "response too big",
+            24 => "message not found",
+            WRONG_PASSWORD => "wrong password",
+            WOULD_REVERT => "would revert",
+            99 => "internal error",
+            _ => "unlisted",
+        };
+        format!("code {rc} ({name})")
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -128,10 +99,8 @@ mod ffi {
         pub data: [u8; 16],
     }
 
-    /// One program's shard on an account (LEZ v0.3.0 accounts are sharded by
-    /// owning program; the native balance is the native token program's).
     #[repr(C)]
-    pub struct Shard {
+    pub struct ActorState {
         pub program: Bytes32,
         pub data: *const u8,
         pub data_len: usize,
@@ -139,32 +108,42 @@ mod ffi {
 
     #[repr(C)]
     pub struct Account {
-        /// This account's shards, ordered by program address.
-        pub shards: *const Shard,
-        pub shards_len: usize,
+        pub actor_states: *const ActorState,
+        pub actor_states_len: usize,
         pub nonce: U128,
     }
 
     impl Default for Account {
         fn default() -> Self {
             Self {
-                shards: std::ptr::null(),
-                shards_len: 0,
+                actor_states: std::ptr::null(),
+                actor_states_len: 0,
                 nonce: U128::default(),
             }
         }
     }
 
-    /// The two kinds this module uses: a public account either signs or does
-    /// not. The enum is wider; the private variants never appear here.
+    // FfiAccountIdentityKind and FfiKeyType values, checked against the header by
+    // src/core_ffi_layout.cpp.
     pub const KIND_PUBLIC: i32 = 0;
     pub const KIND_PUBLIC_NO_SIGN: i32 = 1;
+    pub const KIND_PUBLIC_PDA: i32 = 9;
+
+    pub const KEY_TYPE_SCHNORR: i32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SigningKeyState {
+        pub key_type: i32,
+        pub key_commitment: Bytes32,
+    }
 
     #[repr(C)]
     pub struct AccountIdentity {
         pub kind: i32,
         pub account_id: Bytes32,
         pub key_path: *mut c_char,
+        pub initial_key: SigningKeyState,
         pub authority: Bytes32,
         pub seed: Bytes32,
         pub authorization_secret_key: Bytes32,
@@ -172,15 +151,15 @@ mod ffi {
         pub nullifier_public_key: Bytes32,
         pub viewing_public_key: *const u8,
         pub viewing_public_key_len: usize,
-        pub identifier: Bytes32,
     }
 
     impl AccountIdentity {
-        pub fn public(account_id: [u8; 32], signs: bool) -> Self {
+        fn blank(kind: i32, account_id: [u8; 32]) -> Self {
             Self {
-                kind: if signs { KIND_PUBLIC } else { KIND_PUBLIC_NO_SIGN },
+                kind,
                 account_id: Bytes32 { data: account_id },
                 key_path: std::ptr::null_mut(),
+                initial_key: SigningKeyState::default(),
                 authority: Bytes32::default(),
                 seed: Bytes32::default(),
                 authorization_secret_key: Bytes32::default(),
@@ -188,16 +167,85 @@ mod ffi {
                 nullifier_public_key: Bytes32::default(),
                 viewing_public_key: std::ptr::null(),
                 viewing_public_key_len: 0,
-                identifier: Bytes32::default(),
             }
+        }
+
+        pub fn public(account_id: [u8; 32], kind: i32) -> Self {
+            Self::blank(kind, account_id)
+        }
+
+        pub fn public_pda(program: [u8; 32], seed: [u8; 32], account_id: [u8; 32]) -> Self {
+            let mut identity = Self::blank(KIND_PUBLIC_PDA, account_id);
+            identity.authority = Bytes32 { data: program };
+            identity.seed = Bytes32 { data: seed };
+            identity
         }
     }
 
-    /// An account identity with the program shard a transaction selects on it.
     #[repr(C)]
     pub struct AccountMention {
         pub identity: AccountIdentity,
         pub program_account_id: Bytes32,
+        pub authorizes: bool,
+        pub address_openings: *const Bytes32,
+        pub address_openings_size: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FeeState {
+        pub height: u64,
+        pub base_fee_exec: u64,
+        pub base_fee_stor: u64,
+        pub next_base_fee_exec_floor: u64,
+        pub next_base_fee_exec_ceiling: u64,
+        pub next_base_fee_stor_floor: u64,
+        pub next_base_fee_stor_ceiling: u64,
+        pub max_gas_exec: u64,
+        pub max_gas_stor: u64,
+    }
+
+    #[repr(C)]
+    pub struct DryRunReport {
+        pub fee_state: FeeState,
+        pub cycles: u64,
+        pub fee_at_head: U128,
+        pub reserve_at_head: U128,
+        pub wire_bytes: u64,
+        pub revert_reason: *mut c_char,
+        pub headroom_blocks: u64,
+        pub exec_ceiling: u64,
+        pub stor_ceiling: u64,
+        pub headroom_reserve: U128,
+        pub claims: u64,
+        pub swept: U128,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FeeDeclaration {
+        pub payer: Bytes32,
+        pub gas_limit: u64,
+        pub tip: u64,
+        pub max_fee: U128,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct PrivateFee {
+        pub payer: Bytes32,
+        pub reserve: U128,
+        pub tip: u64,
+        pub has_refund_to: bool,
+        pub refund_to: Bytes32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DeclaredFee {
+        pub kind: u32,
+        pub public_fee: FeeDeclaration,
+        pub private_fee: PrivateFee,
     }
 
     #[repr(C)]
@@ -206,6 +254,9 @@ mod ffi {
         pub success: bool,
         pub secrets_data: *const Bytes32,
         pub secrets_size: usize,
+        pub is_dry_run: bool,
+        pub dry_run: DryRunReport,
+        pub fee: DeclaredFee,
     }
 
     impl Default for TransactionResult {
@@ -215,6 +266,22 @@ mod ffi {
                 success: false,
                 secrets_data: std::ptr::null(),
                 secrets_size: 0,
+                is_dry_run: false,
+                dry_run: DryRunReport {
+                    fee_state: FeeState::default(),
+                    cycles: 0,
+                    fee_at_head: U128::default(),
+                    reserve_at_head: U128::default(),
+                    wire_bytes: 0,
+                    revert_reason: std::ptr::null_mut(),
+                    headroom_blocks: 0,
+                    exec_ceiling: 0,
+                    stor_ceiling: 0,
+                    headroom_reserve: U128::default(),
+                    claims: 0,
+                    swept: U128::default(),
+                },
+                fee: DeclaredFee::default(),
             }
         }
     }
@@ -229,19 +296,23 @@ mod ffi {
         pub fn wallet_ffi_open(
             config_path: *const c_char,
             storage_path: *const c_char,
-        ) -> *mut WalletHandle;
+            sequencer: *const c_void,
+            password: *const c_char,
+            out_handle: *mut *mut WalletHandle,
+        ) -> i32;
 
         pub fn wallet_ffi_create_new(
             config_path: *const c_char,
             storage_path: *const c_char,
             password: *const c_char,
+            sequencer: *const c_void,
         ) -> CreateWalletOutput;
 
         pub fn wallet_ffi_save(handle: *mut WalletHandle) -> i32;
 
         pub fn wallet_ffi_import_public_account(
             handle: *mut WalletHandle,
-            private_key_hex: *const c_char,
+            secret_hex: *const c_char,
         ) -> i32;
 
         pub fn wallet_ffi_create_account_public(
@@ -264,13 +335,19 @@ mod ffi {
             out_balance: *mut [u8; 16],
         ) -> i32;
 
+        pub fn wallet_ffi_get_public_account_initial_key(
+            handle: *mut WalletHandle,
+            account_id: *const Bytes32,
+            out_initial_key: *mut SigningKeyState,
+        ) -> i32;
+
         pub fn wallet_ffi_send_generic_public_transaction(
             handle: *mut WalletHandle,
             account_mentions: *const AccountMention,
             account_mentions_size: usize,
-            instruction_data: *const u8,
-            instruction_data_size: usize,
-            program_account_id: Bytes32,
+            root_mention: usize,
+            message: *const u8,
+            message_size: usize,
             payer: *const Bytes32,
             out_result: *mut TransactionResult,
         ) -> i32;
@@ -283,84 +360,120 @@ mod ffi {
             handle: *mut WalletHandle,
             out_block_height: *mut u64,
         ) -> i32;
+
+        pub fn primitives_ffi_free_cstring(block: *mut c_char);
     }
+
+    // The layouts a C compiler gives core_ffi.h's structs on a 64-bit target, checked against
+    // the copies above: an edit to a copy that leaves the C layout fails the build here. The
+    // header itself is not visible to this crate's build; src/core_ffi_layout.cpp checks it
+    // against the same numbers in the plugin build. Change both together. A field that padding
+    // follows also states its width (`@ offset: width`): the next offset does not pin it.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        use std::mem::offset_of;
+        const fn width<T, F>(_: fn(&T) -> &F) -> usize {
+            size_of::<F>()
+        }
+        macro_rules! layout {
+            ($t:ty, $size:literal, $align:literal
+             $(, $field:ident @ $offset:literal $(: $width:literal)?)*) => {
+                assert!(size_of::<$t>() == $size, concat!("size of ", stringify!($t)));
+                assert!(align_of::<$t>() == $align, concat!("align of ", stringify!($t)));
+                $(
+                    assert!(
+                        offset_of!($t, $field) == $offset,
+                        concat!("offset of ", stringify!($t), ".", stringify!($field))
+                    );
+                    $(assert!(
+                        width(|v: &$t| &v.$field) == $width,
+                        concat!("width of ", stringify!($t), ".", stringify!($field))
+                    );)?
+                )*
+            };
+        }
+        layout!(Bytes32, 32, 1, data @ 0);
+        layout!(U128, 16, 1, data @ 0);
+        layout!(ActorState, 48, 8, program @ 0, data @ 32, data_len @ 40);
+        layout!(Account, 32, 8, actor_states @ 0, actor_states_len @ 8, nonce @ 16);
+        layout!(SigningKeyState, 36, 4, key_type @ 0, key_commitment @ 4);
+        layout!(
+            AccountIdentity, 264, 8,
+            kind @ 0, account_id @ 4: 32, key_path @ 40, initial_key @ 48, authority @ 84,
+            seed @ 116, authorization_secret_key @ 148, nullifier_secret_key @ 180,
+            nullifier_public_key @ 212: 32, viewing_public_key @ 248, viewing_public_key_len @ 256
+        );
+        layout!(
+            AccountMention, 320, 8,
+            identity @ 0, program_account_id @ 264, authorizes @ 296: 1, address_openings @ 304,
+            address_openings_size @ 312
+        );
+        layout!(
+            FeeState, 72, 8,
+            height @ 0, base_fee_exec @ 8, base_fee_stor @ 16, next_base_fee_exec_floor @ 24,
+            next_base_fee_exec_ceiling @ 32, next_base_fee_stor_floor @ 40,
+            next_base_fee_stor_ceiling @ 48, max_gas_exec @ 56, max_gas_stor @ 64
+        );
+        layout!(
+            DryRunReport, 192, 8,
+            fee_state @ 0, cycles @ 72, fee_at_head @ 80, reserve_at_head @ 96, wire_bytes @ 112,
+            revert_reason @ 120, headroom_blocks @ 128, exec_ceiling @ 136, stor_ceiling @ 144,
+            headroom_reserve @ 152, claims @ 168, swept @ 176
+        );
+        layout!(FeeDeclaration, 64, 8, payer @ 0, gas_limit @ 32, tip @ 40, max_fee @ 48);
+        layout!(
+            PrivateFee, 96, 8,
+            payer @ 0, reserve @ 32, tip @ 48, has_refund_to @ 56, refund_to @ 57: 32
+        );
+        layout!(DeclaredFee, 168, 8, kind @ 0: 4, public_fee @ 8, private_fee @ 72);
+        layout!(
+            TransactionResult, 400, 8,
+            tx_hash @ 0, success @ 8: 1, secrets_data @ 16, secrets_size @ 24,
+            is_dry_run @ 32: 1, dry_run @ 40, fee @ 232
+        );
+        layout!(CreateWalletOutput, 16, 8, wallet @ 0, mnemonic @ 8);
+    };
 }
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "unsafe impl Send/Sync for the opaque core_ffi wallet pointer"
+)]
 mod handle {
-    /// The opaque wallet pointer.
-    ///
-    /// `wallet_ffi` locks the wallet inside every entry point, so the pointer
-    /// is safe to share between threads; the `RwLock` around it is about *our*
-    /// sequencing (a derivation must not overlap a read), not its.
     pub struct Handle(pub *mut super::ffi::WalletHandle);
 
     // SAFETY: the pointer is opaque — this crate never dereferences it — and
     // every library entry point takes the wallet's own lock before use.
     unsafe impl Send for Handle {}
+    // SAFETY: a shared `&Handle` only passes the pointer to core_ffi entry points, each of
+    // which takes the wallet's own lock, so concurrent calls are serialized by the library.
     unsafe impl Sync for Handle {}
 }
 use handle::Handle;
 
 pub(crate) enum Readiness {
-    /// Bring-up has not finished: still opening, importing or syncing. The
-    /// string says what it is waiting on, for a human reading `wallet_status`;
-    /// empty until bring-up has something more specific to report.
     Pending(String),
-    /// Open and caught up to the head it last observed.
     Ready,
-    /// Bring-up gave up; the string is the reason, already logged.
     Failed(String),
 }
 
-struct State {
-    readiness: Readiness,
-    /// The account this module signs and pays with: `LEZ_RLN_PAYER`, the
-    /// account `LEZ_RLN_PAYER_KEY` imported, or one derived at bring-up.
-    /// Empty until bring-up settles.
+static STATE: Mutex<Readiness> = Mutex::new(Readiness::Pending(String::new()));
+
+struct Wallet {
+    handle: Handle,
     payer_hex: String,
-    /// Shared for reads and sends, exclusive for deriving an account. Callers
-    /// clone the `Arc` and drop the state lock before calling: holding it
-    /// across a sequencer round trip would serialize every handler, the wedge
-    /// the `single` -> `multi` concurrency bump was made to escape.
-    wallet: Option<Arc<RwLock<Handle>>>,
+    payer_public_key: String,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    readiness: Readiness::Pending(String::new()),
-    payer_hex: String::new(),
-    wallet: None,
-});
+static WALLET: OnceLock<Wallet> = OnceLock::new();
 
-/// Held across a submission and nothing else.
-///
-/// A transaction's nonce is read from confirmed on-chain state, not from a
-/// local counter, and it only advances once the transaction settles. Two
-/// submissions from one account that overlap that window therefore build with
-/// the same nonce and one is dropped. Before the registry took the native
-/// asset that needed a shared LEZ_RLN_PAYER to happen; now the signer IS the
-/// payer, so it is the ordinary case.
-///
-/// `REG_IN_FLIGHT` does not cover this — it keys on the membership PDA, so
-/// two DIFFERENT memberships still race. Reads are deliberately outside: the
-/// `single` -> `multi` bump exists to keep them concurrent.
 static SEND_LOCK: Mutex<()> = Mutex::new(());
 
-/// Signalled once bring-up settles, either way.
 static SETTLED: Condvar = Condvar::new();
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-// ------------------------------------------------------------ network choice
-
-/// Who decided which network a home talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
-    /// The built-in table, from `LEZ_RLN_NETWORK` or `use_network`.
     Table,
-    /// `LEZ_RLN_NETWORK` naming the chain `LEZ_RLN_SEQUENCER` points at.
     Env,
 }
 
@@ -373,58 +486,45 @@ impl Source {
     }
 }
 
-/// What a home is known to be pointed at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Binding {
-    /// Configured outside the table — a staged home without a marker, or
-    /// `LEZ_RLN_SEQUENCER` alone. Its network has no name here, so nothing is
-    /// checked against it.
     Operator,
-    /// Recorded in `network.json`.
     Recorded { network: String, source: Source },
 }
 
-/// The environment `plan_home` reads, trimmed; empty means unset. A struct
-/// rather than `std::env` so the tests can say what they mean without
-/// mutating the process environment under a parallel test runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HomeBinding {
+    Unresolved,
+    Awaiting,
+    Failed,
+    Operator,
+    Recorded { network: String, source: Source },
+}
+
 pub(crate) struct EnvView {
     pub(crate) sequencer: String,
-    /// Lowercased: a CAIP-2 `logos` reference is.
     pub(crate) network: String,
 }
 
 impl EnvView {
     fn from_env() -> Self {
         let read = |name: &str| std::env::var(name).unwrap_or_default().trim().to_owned();
-        Self {
-            sequencer: read(SEQUENCER_ENV),
-            network: read(NETWORK_ENV).to_ascii_lowercase(),
-        }
+        let sequencer = read(SEQUENCER_ENV);
+        let mut network = read(NETWORK_ENV);
+        network.make_ascii_lowercase();
+        Self { sequencer, network }
     }
 }
 
-/// How bring-up should treat a home, decided before anything is written.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
-    /// The home is configured already: open it as it stands.
     Adopt(Binding),
-    /// Write a config for `sequencer` (and the marker the binding implies),
-    /// then open.
     Provision { sequencer: String, binding: Binding },
-    /// Nothing says which chain: wait for `use_network`.
     AwaitSelection,
-    /// Bring-up cannot start, and waiting will not change that.
     Failed(String),
 }
 
-/// Decide what a home needs, in precedence order: an existing config (never
-/// rewritten — adopting a home means adopting the chain it already points at,
-/// and re-pointing a wallet that holds registered memberships would strand
-/// them), then `LEZ_RLN_SEQUENCER` (optionally labelled by `LEZ_RLN_NETWORK`),
-/// then `LEZ_RLN_NETWORK` alone through the table, then nothing — which is not
-/// a failure since 4.1.0, because the consumer's registry id can still name
-/// the network.
-pub(crate) fn plan_home(home: &Path, env: &EnvView) -> Plan {
+pub(crate) fn plan_home(home: &Path, env: EnvView) -> Plan {
     if home.join(CONFIG_FILE).exists() {
         return match read_marker(home) {
             Ok(binding) => Plan::Adopt(binding.unwrap_or(Binding::Operator)),
@@ -435,35 +535,43 @@ pub(crate) fn plan_home(home: &Path, env: &EnvView) -> Plan {
         let binding = if env.network.is_empty() {
             Binding::Operator
         } else {
-            Binding::Recorded { network: env.network.clone(), source: Source::Env }
+            Binding::Recorded {
+                network: env.network,
+                source: Source::Env,
+            }
         };
-        return Plan::Provision { sequencer: env.sequencer.clone(), binding };
+        return Plan::Provision {
+            sequencer: env.sequencer,
+            binding,
+        };
     }
     if !env.network.is_empty() {
         return match networks::network(&env.network) {
             Some(n) => Plan::Provision {
                 sequencer: n.sequencer.clone(),
-                binding: Binding::Recorded { network: n.reference.clone(), source: Source::Table },
+                binding: Binding::Recorded {
+                    network: n.reference.clone(),
+                    source: Source::Table,
+                },
             },
             None => Plan::Failed(format!(
                 "{NETWORK_ENV}: {}",
-                unknown_network(&env.network)
+                unknown_network(&env.network, &networks::known_references())
             )),
         };
     }
     Plan::AwaitSelection
 }
 
-fn unknown_network(reference: &str) -> String {
-    format!(
-        "unknown network '{reference}' (known: {}); set {SEQUENCER_ENV} or {HOME_ENV}",
-        networks::known_references().join(", ")
-    )
+fn unknown_network(reference: &str, known: &[&str]) -> String {
+    let known = if known.is_empty() {
+        "none".to_owned()
+    } else {
+        known.join(", ")
+    };
+    format!("unknown network '{reference}' (known: {known}); set {SEQUENCER_ENV} or {HOME_ENV}")
 }
 
-/// The home's `network.json`, if it has one. A marker that exists but does not
-/// parse is an error rather than "no marker": reading it as operator-configured
-/// would silently switch the network check off.
 fn read_marker(home: &Path) -> Result<Option<Binding>, String> {
     let path = home.join(NETWORK_FILE);
     let raw = match std::fs::read_to_string(&path) {
@@ -471,9 +579,12 @@ fn read_marker(home: &Path) -> Result<Option<Binding>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
-    let doc: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
-    let network = doc.get("network").and_then(|v| v.as_str()).unwrap_or_default();
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
+    let network = match doc.get_mut("network").map(serde_json::Value::take) {
+        Some(serde_json::Value::String(network)) => network,
+        _ => String::new(),
+    };
     let source = match doc.get("source").and_then(|v| v.as_str()) {
         Some("table") => Source::Table,
         Some("env") => Source::Env,
@@ -482,14 +593,9 @@ fn read_marker(home: &Path) -> Result<Option<Binding>, String> {
     if network.is_empty() {
         return Err(format!("{} names no network", path.display()));
     }
-    Ok(Some(Binding::Recorded { network: network.to_owned(), source }))
+    Ok(Some(Binding::Recorded { network, source }))
 }
 
-/// Write a home's config and marker. The marker goes first: a crash between
-/// the two leaves a marker with no config, which the next start ignores and
-/// overwrites, whereas the other order would leave a config that reads as
-/// operator-configured and so is never checked. Each file is written to a
-/// sibling and renamed into place, so neither is ever seen half-written.
 pub(crate) fn provision_home(home: &Path, sequencer: &str, binding: &Binding) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let marker = home.join(NETWORK_FILE);
@@ -498,8 +604,6 @@ pub(crate) fn provision_home(home: &Path, sequencer: &str, binding: &Binding) ->
             let doc = serde_json::json!({ "network": network, "source": source.as_str() });
             write_atomic(&marker, &doc.to_string())?;
         }
-        // A marker left by an interrupted provisioning must not outlive it and
-        // bind a home the operator has since pointed elsewhere.
         Binding::Operator => match std::fs::remove_file(&marker) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -515,36 +619,23 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
 }
 
-/// Where network selection stands.
 enum Selection {
-    /// `on_context_ready` has not run, so the home is not known yet.
     Unresolved,
-    /// The home is known and unconfigured; bring-up waits for `use_network`.
     Awaiting(PathBuf),
-    /// Configured; bring-up has been started for it.
     Bound { home: PathBuf, binding: Binding },
-    /// Bring-up cannot start; the reason, already reported.
     Failed(String),
 }
 
 struct Selector {
     selection: Selection,
-    /// `use_network` against an operator-configured home says once that it is
-    /// not checking, not once per registry per restart of the consumer.
     operator_noted: bool,
 }
 
-/// Serializes network selection: two consumers naming two networks at once
-/// must not both find the home unconfigured.
-///
-/// Lock order: `SELECTION` before `STATE`, never the reverse — `pending` and
-/// `fail` take `STATE` while this is held.
 static SELECTION: Mutex<Selector> = Mutex::new(Selector {
     selection: Selection::Unresolved,
     operator_noted: false,
 });
 
-/// What a selection step asks the caller to do once it has decided.
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     None,
@@ -553,23 +644,106 @@ enum Action {
     Fail(String),
 }
 
-/// Run an `Action`. Kept apart from the decisions so the tests can make them
-/// without spawning a bring-up thread or touching the shared state.
 fn perform(action: Action) {
     match action {
         Action::None => {}
         Action::Start(home) => start_bring_up(home),
         Action::Await => pending(AWAIT_DETAIL),
-        Action::Fail(reason) => fail(&reason),
+        Action::Fail(reason) => fail(reason),
     }
 }
 
-/// Record a plan's outcome and say what to do about it.
+fn normalize_sequencer_url(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+fn update_config_sequencer(raw: &str, sequencer: &str) -> Result<String, String> {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Err("expected a JSON object".to_owned());
+    };
+    let seq = serde_json::Value::String(sequencer.to_owned());
+    obj.insert("sequencer_addr".to_owned(), seq.clone());
+    match obj.get_mut("sequencer").and_then(|v| v.as_object_mut()) {
+        Some(inner) => {
+            inner.insert("sequencer_addr".to_owned(), seq.clone());
+        }
+        None => {
+            obj.insert(
+                "sequencer".to_owned(),
+                serde_json::json!({ "sequencer_addr": sequencer }),
+            );
+        }
+    }
+    match obj
+        .get_mut("sequencers")
+        .and_then(|v| v.as_array_mut())
+        .and_then(|arr| arr.first_mut())
+        .and_then(|first| first.as_object_mut())
+    {
+        Some(first) => {
+            first.insert("sequencer_addr".to_owned(), seq);
+        }
+        None => {
+            obj.insert(
+                "sequencers".to_owned(),
+                serde_json::json!([{ "sequencer_addr": sequencer }]),
+            );
+        }
+    }
+    Ok(doc.to_string())
+}
+
+fn reconcile_table_sequencer(home: &Path, binding: &Binding) -> Result<(), String> {
+    let Binding::Recorded {
+        network,
+        source: Source::Table,
+    } = binding
+    else {
+        return Ok(());
+    };
+    let Some(entry) = networks::network(network) else {
+        return Err(format!(
+            "wallet home {} is bound to table network '{network}', which is no longer in the \
+             network table ({})",
+            home.display(),
+            unknown_network(network, &networks::known_references()),
+        ));
+    };
+    let config_path = home.join(CONFIG_FILE);
+    let raw = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("read {}: {e}", config_path.display()))?;
+    let saved = sequencer_of_config(&raw);
+    if saved.as_deref().map(normalize_sequencer_url)
+        == Some(normalize_sequencer_url(&entry.sequencer))
+    {
+        return Ok(());
+    }
+    let updated = update_config_sequencer(&raw, &entry.sequencer)
+        .map_err(|e| format!("update {} for table network '{network}': {e}", config_path.display()))?;
+    write_atomic(&config_path, &updated)?;
+    eprintln!(
+        "lez-rln wallet: updated {} sequencer for table network '{network}' from {} to {}",
+        home.display(),
+        saved.as_deref().unwrap_or("<missing>"),
+        entry.sequencer,
+    );
+    Ok(())
+}
+
 fn apply_plan(sel: &mut Selector, home: PathBuf, plan: Plan) -> Action {
     match plan {
         Plan::Adopt(binding) => {
+            if let Err(e) = reconcile_table_sequencer(&home, &binding) {
+                sel.selection = Selection::Failed(e.clone());
+                return Action::Fail(e);
+            }
             log_binding("adopting", &home, &binding);
-            sel.selection = Selection::Bound { home: home.clone(), binding };
+            sel.selection = Selection::Bound {
+                home: home.clone(),
+                binding,
+            };
             Action::Start(home)
         }
         Plan::Provision { sequencer, binding } => {
@@ -578,7 +752,10 @@ fn apply_plan(sel: &mut Selector, home: PathBuf, plan: Plan) -> Action {
                 return Action::Fail(e);
             }
             log_binding(&format!("provisioned for {sequencer}"), &home, &binding);
-            sel.selection = Selection::Bound { home: home.clone(), binding };
+            sel.selection = Selection::Bound {
+                home: home.clone(),
+                binding,
+            };
             Action::Start(home)
         }
         Plan::AwaitSelection => {
@@ -595,7 +772,10 @@ fn apply_plan(sel: &mut Selector, home: PathBuf, plan: Plan) -> Action {
 
 fn log_binding(what: &str, home: &Path, binding: &Binding) {
     match binding {
-        Binding::Operator => eprintln!("lez-rln wallet: {what} {} (operator-configured)", home.display()),
+        Binding::Operator => eprintln!(
+            "lez-rln wallet: {what} {} (operator-configured)",
+            home.display()
+        ),
         Binding::Recorded { network, source } => eprintln!(
             "lez-rln wallet: {what} {} (network {network}, from {})",
             home.display(),
@@ -604,23 +784,24 @@ fn log_binding(what: &str, home: &Path, binding: &Binding) {
     }
 }
 
-/// `use_network`'s reply.
 #[derive(Debug, PartialEq, Eq)]
 struct NetworkReply {
     accepted: bool,
     detail: String,
-    /// The network the home serves under the requested name: the recorded
-    /// one, the requested one for an operator-configured home, "" if none.
     network: String,
-    /// Not accepted YET: the home is not known, ask again.
     retry: bool,
-    /// "table" | "env" | "operator"; "" when nothing is bound.
     source: &'static str,
 }
 
 impl NetworkReply {
     fn refused(detail: String, network: &str) -> Self {
-        Self { accepted: false, detail, network: network.to_owned(), retry: false, source: "" }
+        Self {
+            accepted: false,
+            detail,
+            network: network.to_owned(),
+            retry: false,
+            source: "",
+        }
     }
 
     fn to_json(&self) -> String {
@@ -635,9 +816,6 @@ impl NetworkReply {
     }
 }
 
-/// Decide a `use_network` request against where selection stands. Writes the
-/// home's files when it binds one; the returned `Action` is what the caller
-/// still has to do.
 fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action) {
     let reference = reference.trim().to_ascii_lowercase();
     let home = match &sel.selection {
@@ -651,7 +829,7 @@ fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action)
                     source: "",
                 },
                 Action::None,
-            )
+            );
         }
         Selection::Failed(reason) => {
             return (
@@ -660,21 +838,26 @@ fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action)
             )
         }
         Selection::Bound { home, binding } => {
-            return (answer_bound(home, binding, &reference, &mut sel.operator_noted), Action::None)
+            return (
+                answer_bound(home, binding, reference, &mut sel.operator_noted),
+                Action::None,
+            )
         }
         Selection::Awaiting(home) => home.clone(),
     };
 
-    // Re-checked under the lock: a home someone configured since bring-up
-    // looked is adopted as it stands, never overwritten.
     if home.join(CONFIG_FILE).exists() {
-        let action = apply_plan(sel, home.clone(), plan_home(&home, &EnvView {
-            sequencer: String::new(),
-            network: String::new(),
-        }));
+        let plan = plan_home(
+            &home,
+            EnvView {
+                sequencer: String::new(),
+                network: String::new(),
+            },
+        );
+        let action = apply_plan(sel, home, plan);
         let reply = match &sel.selection {
             Selection::Bound { home, binding } => {
-                answer_bound(home, binding, &reference, &mut sel.operator_noted)
+                answer_bound(home, binding, reference, &mut sel.operator_noted)
             }
             Selection::Failed(reason) => {
                 NetworkReply::refused(format!("the wallet cannot come up: {reason}"), "")
@@ -685,20 +868,32 @@ fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action)
     }
 
     let Some(network) = networks::network(&reference) else {
-        return (NetworkReply::refused(unknown_network(&reference), ""), Action::None);
+        return (
+            NetworkReply::refused(
+                unknown_network(&reference, &networks::known_references()),
+                "",
+            ),
+            Action::None,
+        );
     };
-    let binding = Binding::Recorded { network: network.reference.clone(), source: Source::Table };
+    let binding = Binding::Recorded {
+        network: network.reference.clone(),
+        source: Source::Table,
+    };
     let action = apply_plan(
         sel,
         home,
-        Plan::Provision { sequencer: network.sequencer.clone(), binding },
+        Plan::Provision {
+            sequencer: network.sequencer.clone(),
+            binding,
+        },
     );
     let reply = match &action {
         Action::Fail(e) => NetworkReply::refused(e.clone(), ""),
         _ => NetworkReply {
             accepted: true,
             detail: String::new(),
-            network: network.reference.clone(),
+            network: reference,
             retry: false,
             source: Source::Table.as_str(),
         },
@@ -709,7 +904,7 @@ fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action)
 fn answer_bound(
     home: &Path,
     binding: &Binding,
-    reference: &str,
+    reference: String,
     operator_noted: &mut bool,
 ) -> NetworkReply {
     match binding {
@@ -725,15 +920,15 @@ fn answer_bound(
             NetworkReply {
                 accepted: true,
                 detail: "operator-configured home; the network is not checked".to_owned(),
-                network: reference.to_owned(),
+                network: reference,
                 retry: false,
                 source: "operator",
             }
         }
-        Binding::Recorded { network, source } if network == reference => NetworkReply {
+        Binding::Recorded { network, source } if *network == reference => NetworkReply {
             accepted: true,
             detail: String::new(),
-            network: network.clone(),
+            network: reference,
             retry: false,
             source: source.as_str(),
         },
@@ -748,9 +943,6 @@ fn answer_bound(
     }
 }
 
-/// Bind this module's wallet to the network a consumer's registry id names,
-/// if nothing has bound it yet; otherwise say whether it matches. See
-/// `select_network` and the `.lidl` for the reply.
 pub(crate) fn use_network(reference: &str) -> String {
     let mut sel = lock(&SELECTION);
     let (reply, action) = select_network(&mut sel, reference);
@@ -764,35 +956,46 @@ pub(crate) fn use_network(reference: &str) -> String {
     reply.to_json()
 }
 
-/// The network the wallet's home is recorded as bound to; `None` while
-/// unbound or operator-configured.
 pub(crate) fn bound_network() -> Option<String> {
     match &lock(&SELECTION).selection {
-        Selection::Bound { binding: Binding::Recorded { network, .. }, .. } => {
-            Some(network.clone())
-        }
+        Selection::Bound {
+            binding: Binding::Recorded { network, .. },
+            ..
+        } => Some(network.clone()),
         _ => None,
     }
 }
 
-/// The sequencer the wallet's home is configured with; `None` until a network
-/// is selected, or when the config names none. Read from the file rather than
-/// the wallet, so it answers while bring-up is still opening the wallet.
+pub(crate) fn home_binding() -> HomeBinding {
+    match &lock(&SELECTION).selection {
+        Selection::Unresolved => HomeBinding::Unresolved,
+        Selection::Awaiting(_) => HomeBinding::Awaiting,
+        Selection::Failed(_) => HomeBinding::Failed,
+        Selection::Bound {
+            binding: Binding::Operator,
+            ..
+        } => HomeBinding::Operator,
+        Selection::Bound {
+            binding: Binding::Recorded { network, source },
+            ..
+        } => HomeBinding::Recorded {
+            network: network.clone(),
+            source: *source,
+        },
+    }
+}
+
 pub(crate) fn sequencer_addr() -> Option<String> {
-    let home = match &lock(&SELECTION).selection {
-        Selection::Bound { home, .. } => home.clone(),
+    let path = match &lock(&SELECTION).selection {
+        Selection::Bound { home, .. } => home.join(CONFIG_FILE),
         _ => return None,
     };
-    let path = home.join(CONFIG_FILE);
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| eprintln!("lez-rln wallet: read {}: {e}", path.display()))
         .ok()?;
     sequencer_of_config(&raw)
 }
 
-/// `sequencer.sequencer_addr`, else `sequencers[0].sequencer_addr`, else the
-/// flat `sequencer_addr` — the shapes `wallet_config_json` writes, since an
-/// adopted home may carry any of them.
 fn sequencer_of_config(raw: &str) -> Option<String> {
     let config: serde_json::Value = serde_json::from_str(raw).ok()?;
     config
@@ -805,12 +1008,6 @@ fn sequencer_of_config(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-// ------------------------------------------------------------------ bring-up
-
-/// Resolve the wallet home and decide what it needs. Called from
-/// `on_context_ready`, which runs on the host's Qt main thread — so the only
-/// work done here is a few small file writes; opening a wallet calibrates
-/// sequencers and then syncs the chain, and that runs on its own thread.
 pub(crate) fn spawn_bring_up(persistence_path: &str) {
     let mut sel = lock(&SELECTION);
     if !matches!(sel.selection, Selection::Unresolved) {
@@ -826,23 +1023,18 @@ pub(crate) fn spawn_bring_up(persistence_path: &str) {
                      has nowhere to live"
                 );
                 sel.selection = Selection::Failed(reason.clone());
-                fail(&reason);
+                fail(reason);
                 return;
             }
             PathBuf::from(persistence_path).join("wallet-home")
         }
     };
-    let plan = plan_home(&home, &EnvView::from_env());
+    let plan = plan_home(&home, EnvView::from_env());
     let action = apply_plan(&mut sel, home, plan);
     perform(action);
 }
 
-/// Open a configured home on its own thread.
 fn start_bring_up(home: PathBuf) {
-    // One bring-up per process, ever. It retries an unreachable sequencer
-    // indefinitely, so a second call would leave two loops opening the same
-    // home against each other rather than the one wasted attempt it used to
-    // cost.
     if BRINGUP_STARTED.swap(true, Ordering::SeqCst) {
         eprintln!("lez-rln wallet: bring-up already running, ignoring the repeat");
         return;
@@ -853,98 +1045,78 @@ fn start_bring_up(home: PathBuf) {
         .map(|_| ())
         .unwrap_or_else(|e| {
             BRINGUP_STARTED.store(false, Ordering::SeqCst);
-            fail(&format!("cannot spawn the wallet bring-up thread: {e}"));
+            fail(format!("cannot spawn the wallet bring-up thread: {e}"));
         });
 }
 
-/// Guards `spawn_bring_up` against a second entry; see there.
 static BRINGUP_STARTED: AtomicBool = AtomicBool::new(false);
 
-fn fail(reason: &str) {
+fn fail(reason: String) {
     eprintln!("lez-rln wallet: {reason}");
     let mut state = lock(&STATE);
-    state.readiness = Readiness::Failed(reason.to_owned());
+    *state = Readiness::Failed(reason);
     SETTLED.notify_all();
 }
 
-/// Say what bring-up is waiting on, without settling it.
-///
-/// Deliberately does not notify `SETTLED`: nothing has settled, and waking
-/// every waiting handler to tell it to keep waiting would only spin them
-/// against `READY_WAIT`.
-fn pending(detail: &str) {
+fn pending(detail: impl Into<String>) {
     let mut state = lock(&STATE);
-    state.readiness = Readiness::Pending(detail.to_owned());
+    *state = Readiness::Pending(detail.into());
 }
 
 fn bring_up(home: &Path) {
     if let Err(e) = std::fs::create_dir_all(home) {
-        fail(&format!("create {}: {e}", home.display()));
+        fail(format!("create {}: {e}", home.display()));
         return;
     }
-    // The config is in place by now: `plan_home` adopted it or wrote it.
     let config_path = home.join(CONFIG_FILE);
     let storage_path = home.join("storage.json");
 
-    let handle = open_with_retry(&config_path, &storage_path);
+    let handle = match open_with_retry(&config_path, &storage_path) {
+        Ok(h) => h,
+        Err(e) => {
+            fail(e);
+            return;
+        }
+    };
 
     if let Err(e) = import_payer_key(&handle) {
-        fail(&e);
+        fail(e);
         return;
     }
 
     let payer_hex = match resolve_payer(&handle, home) {
         Ok(p) => p,
         Err(e) => {
-            fail(&e);
+            fail(e);
+            return;
+        }
+    };
+    let payer_public_key = match initial_key_of(&handle, &payer_hex) {
+        Ok(key) => key,
+        Err(e) => {
+            fail(e);
             return;
         }
     };
 
     match sync(&handle) {
         Ok(head) => eprintln!("lez-rln wallet: synced to block {head}"),
-        // Account reads go to the sequencer rather than to local state, so a
-        // wallet that opened but has not caught up still answers them.
         Err(e) => eprintln!("lez-rln wallet: initial sync incomplete: {e}"),
     }
 
     let mut state = lock(&STATE);
-    state.wallet = Some(Arc::new(RwLock::new(handle)));
-    state.payer_hex = payer_hex;
-    state.readiness = Readiness::Ready;
+    let _ = WALLET.set(Wallet {
+        handle,
+        payer_hex,
+        payer_public_key,
+    });
+    *state = Readiness::Ready;
     SETTLED.notify_all();
+    drop(state);
     eprintln!("lez-rln wallet: ready ({})", home.display());
 }
 
-/// Open the wallet, retrying for as long as it takes.
-///
-/// Opening a wallet is a chain read: `wallet_ffi_open` builds the sequencer
-/// client, which calibrates every configured endpoint and then drops any it has
-/// no statistics for — so on a fresh home an unreachable sequencer leaves the
-/// leader list empty and the open fails outright. That is the ordinary shape of
-/// a node started while the chain is down, and it used to be terminal: one
-/// failure latched `Failed`, nothing re-armed it, and the node never registered
-/// again however healthy the chain became. A node that gives up is a node that
-/// is still broken an hour after the outage ended.
-///
-/// So there is no attempt limit and no deadline, for the same reason
-/// `logos-rln-module`'s funding wait has none: nothing this module can do makes
-/// the sequencer answer sooner, and a deadline only converts a recoverable
-/// outage into a permanent one. The wallet stays `pending` throughout, which is
-/// precisely the answer that tells a consumer to come back — `failed` is
-/// reserved for the causes where waiting cannot help, and an unreachable
-/// sequencer is not one of them.
-///
-/// The FFI reports a failed open as a null handle and nothing more, so a
-/// corrupt storage file is indistinguishable here from an unreachable chain and
-/// is retried the same way. That is the right trade: the node is equally
-/// unusable under either cause, so the only cost is the word `wallet_status`
-/// prints, while the benefit is that the common cause now heals itself. The
-/// detail string carries the real error either way, and `LATCH_AFTER` makes a
-/// persistent failure say so in as many words.
-fn open_with_retry(config: &Path, storage: &Path) -> Handle {
-    /// Past this much continuous failure, keep retrying but stop implying the
-    /// wait is routine: something needs looking at.
+fn open_with_retry(config: &Path, storage: &Path) -> Result<Handle, String> {
     const LATCH_AFTER: Duration = Duration::from_secs(600);
 
     let start = Instant::now();
@@ -959,9 +1131,10 @@ fn open_with_retry(config: &Path, storage: &Path) -> Handle {
                         start.elapsed().as_secs()
                     );
                 }
-                return h;
+                return Ok(h);
             }
-            Err(e) => {
+            Err(OpenError::Fatal(e)) => return Err(e),
+            Err(OpenError::Retry(e)) => {
                 let waited = start.elapsed();
                 let detail = if waited >= LATCH_AFTER {
                     format!(
@@ -972,22 +1145,16 @@ fn open_with_retry(config: &Path, storage: &Path) -> Handle {
                 } else {
                     format!("opening the wallet: {e}")
                 };
-                // Loud on the first failure and then once per escalation, not
-                // once per attempt: at the 5s cadence a long outage would
-                // otherwise bury every other line in the node's log.
                 if attempt == 1 || waited >= LATCH_AFTER {
                     eprintln!("lez-rln wallet: {detail}");
                 }
-                pending(&detail);
+                pending(detail);
                 sleep_in_slices(open_retry_interval(waited));
             }
         }
     }
 }
 
-/// Read often at first, then rarely — the cadence `logos-rln-module`'s funding
-/// wait already settled on: 5s for the first minute, 30s to ten minutes, then
-/// every five.
 fn open_retry_interval(waited: Duration) -> Duration {
     if waited < Duration::from_secs(60) {
         Duration::from_secs(5)
@@ -998,8 +1165,6 @@ fn open_retry_interval(waited: Duration) -> Duration {
     }
 }
 
-/// Sleep in short slices so a five-minute backoff does not keep the process
-/// alive for five minutes past a shutdown.
 fn sleep_in_slices(total: Duration) {
     const SLICE: Duration = Duration::from_secs(5);
     let mut left = total;
@@ -1010,44 +1175,122 @@ fn sleep_in_slices(total: Duration) {
     }
 }
 
-#[allow(unsafe_code)]
-fn open_or_create(config: &Path, storage: &Path) -> Result<Handle, String> {
-    let c = cstring(config)?;
-    let s = cstring(storage)?;
+enum OpenError {
+    Retry(String),
+    Fatal(String),
+}
+
+#[expect(unsafe_code, reason = "core_ffi open/create_new; frees the mnemonic")]
+fn open_or_create(config: &Path, storage: &Path) -> Result<Handle, OpenError> {
+    let c = cstring(config).map_err(OpenError::Fatal)?;
+    let s = cstring(storage).map_err(OpenError::Fatal)?;
+    let pw = CString::new(std::env::var(PASSWORD_ENV).unwrap_or_default())
+        .map_err(|e| OpenError::Fatal(format!("{PASSWORD_ENV}: {e}")))?;
 
     if storage.exists() {
-        // SAFETY: two valid null-terminated paths, alive across the call.
-        let raw = unsafe { ffi::wallet_ffi_open(c.as_ptr(), s.as_ptr()) };
-        if raw.is_null() {
-            return Err(format!("open {} returned no handle", storage.display()));
+        let mut raw: *mut ffi::WalletHandle = std::ptr::null_mut();
+        // SAFETY: three valid null-terminated strings alive across the call, a
+        // null sequencer (the config names it), and an out-pointer we own.
+        let rc = unsafe {
+            ffi::wallet_ffi_open(
+                c.as_ptr(),
+                s.as_ptr(),
+                std::ptr::null(),
+                pw.as_ptr(),
+                &raw mut raw,
+            )
+        };
+        if rc != ffi::SUCCESS || raw.is_null() {
+            return Err(open_error(rc, storage));
         }
         return Ok(Handle(raw));
     }
 
-    // Loud on purpose. A home staged for a deployment carries the payer's
-    // derivation in its storage; creating an empty wallet over a home that was
-    // meant to have one registers nothing, and says why only much later and
-    // only as a fee refusal.
     eprintln!(
         "lez-rln wallet: no storage at {} — creating an empty wallet",
         storage.display()
     );
-    // This wallet build does not use the password for storage encryption
-    // (storage.json is plaintext either way), so there is nothing to remember
-    // and nothing gained by inventing a secret here.
-    let pw = CString::new("").map_err(|e| e.to_string())?;
-    // SAFETY: three valid null-terminated strings, alive across the call.
-    let out = unsafe { ffi::wallet_ffi_create_new(c.as_ptr(), s.as_ptr(), pw.as_ptr()) };
+    // SAFETY: three valid null-terminated strings alive across the call and a
+    // null sequencer.
+    let out = unsafe {
+        ffi::wallet_ffi_create_new(c.as_ptr(), s.as_ptr(), pw.as_ptr(), std::ptr::null())
+    };
     if out.wallet.is_null() {
-        return Err(format!(
+        return Err(OpenError::Retry(format!(
             "create_new at {} returned no handle",
             storage.display()
-        ));
+        )));
     }
-    Ok(Handle(out.wallet))
+    if !out.mnemonic.is_null() {
+        // SAFETY: a string the library handed over, freed exactly once.
+        unsafe { ffi::primitives_ffi_free_cstring(out.mnemonic) };
+    }
+    let handle = Handle(out.wallet);
+    save(&handle).map_err(OpenError::Fatal)?;
+    Ok(handle)
 }
 
-#[allow(unsafe_code)]
+// Opening reads local files only, and core_ffi answers a storage error for any storage it
+// cannot load, which waiting does not change: a storage another LEZ release wrote is one.
+fn open_error(rc: i32, storage: &Path) -> OpenError {
+    match rc {
+        ffi::WRONG_PASSWORD => OpenError::Fatal(format!(
+            "{PASSWORD_ENV} does not open {} — set it to the password the storage was \
+             written with (empty for a plaintext storage)",
+            storage.display()
+        )),
+        ffi::STORAGE_ERROR => OpenError::Fatal(format!(
+            "this LEZ wallet cannot load {} ({}; core_ffi's \"Failed to open wallet\" line says \
+             why) — a wallet home written by another LEZ release does not load in this one; \
+             set {HOME_ENV} to a home made for this release, or move this one aside, then \
+             restart the module: a failed bring-up is not retried",
+            storage.display(),
+            ffi::describe(rc)
+        )),
+        _ => OpenError::Retry(format!("open {}: {}", storage.display(), ffi::describe(rc))),
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "core_ffi wallet_ffi_get_public_account_initial_key"
+)]
+fn initial_key_of(handle: &Handle, payer_hex: &str) -> Result<String, String> {
+    let bytes = crate::hex::hex_to_bytes32(payer_hex)
+        .ok_or_else(|| format!("the payer {payer_hex} is not 32-byte hex"))?;
+    let id = ffi::Bytes32 { data: bytes };
+    let mut out = ffi::SigningKeyState::default();
+    // SAFETY: a live handle, an id we own alive across the call, and an out struct we own. The
+    // library writes a whole `FfiSigningKeyState` into `out`, which is sound because
+    // `SigningKeyState` has that C struct's layout: the `layout!` block in `ffi` checks the copy
+    // and src/core_ffi_layout.cpp checks the header, against the same numbers.
+    let rc = unsafe {
+        ffi::wallet_ffi_get_public_account_initial_key(handle.0, &raw const id, &raw mut out)
+    };
+    if rc != ffi::SUCCESS {
+        return Err(format!(
+            "the payer {payer_hex} has no signing key in this wallet ({}) — it cannot sign a \
+             registration; import its secret with {PAYER_KEY_ENV} or adopt the home that holds it",
+            ffi::describe(rc)
+        ));
+    }
+    key_state_text(&out).ok_or_else(|| {
+        format!(
+            "the payer {payer_hex}'s initial key has the unknown key type {}",
+            out.key_type
+        )
+    })
+}
+
+// LEZ writes a key state (genesis `identified.key`, `wallet account show`) as the hex of its
+// borsh encoding: the key type's byte, then the commitment. Schnorr is 0 in the C enum and in
+// that encoding alike.
+fn key_state_text(key: &ffi::SigningKeyState) -> Option<String> {
+    (key.key_type == ffi::KEY_TYPE_SCHNORR)
+        .then(|| format!("00{}", bytes_to_hex(&key.key_commitment.data)))
+}
+
+#[expect(unsafe_code, reason = "core_ffi wallet_ffi_import_public_account")]
 fn import_payer_key(handle: &Handle) -> Result<(), String> {
     let Ok(raw) = std::env::var(PAYER_KEY_ENV) else {
         return Ok(());
@@ -1056,94 +1299,102 @@ fn import_payer_key(handle: &Handle) -> Result<(), String> {
     if raw.is_empty() {
         return Ok(());
     }
-    if crate::hex_to_bytes32(raw).is_none() {
+    if crate::hex::hex_to_bytes32(raw).is_none() {
         return Err(format!("{PAYER_KEY_ENV} is not 32-byte hex"));
     }
     let key = CString::new(raw).map_err(|e| e.to_string())?;
     // SAFETY: a live handle and a valid null-terminated hex string.
     let rc = unsafe { ffi::wallet_ffi_import_public_account(handle.0, key.as_ptr()) };
     if rc != ffi::SUCCESS {
-        return Err(format!("{PAYER_KEY_ENV} import failed (code {rc})"));
+        return Err(format!(
+            "{PAYER_KEY_ENV} import failed ({})",
+            ffi::describe(rc)
+        ));
     }
-    save(handle);
-    eprintln!("lez-rln wallet: imported the fee payer's key");
+    save(handle)?;
+    eprintln!("lez-rln wallet: imported the fee payer's secret");
     Ok(())
 }
 
-/// The account this module signs and pays with, decided once at bring-up.
-///
-/// Order: `LEZ_RLN_PAYER` if it names one; otherwise the account recorded in
-/// `payer.json` from a previous run; otherwise derive one and write it down.
-///
-/// Deriving is not funding. No program can mint native balance, so a fresh
-/// account is worth nothing until someone transfers to it — which is exactly
-/// why the id is published (`wallet_status`) rather than kept private: an
-/// operator, or the e2e harness, has to be able to send to it.
-#[allow(unsafe_code)]
+fn fee_payer_env_hex() -> Result<Option<String>, String> {
+    let Ok(raw) = std::env::var("LEZ_RLN_PAYER") else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    crate::hex::canonical_account_hex(raw)
+        .map(Some)
+        .ok_or_else(|| {
+            format!("LEZ_RLN_PAYER is neither 32-byte hex nor a base58 account id: {raw}")
+        })
+}
+
+#[expect(unsafe_code, reason = "core_ffi wallet_ffi_create_account_public")]
 fn resolve_payer(handle: &Handle, home: &Path) -> Result<String, String> {
-    let configured = crate::fee_payer_env_hex();
-    if !configured.is_empty() {
+    if let Some(configured) = fee_payer_env_hex()? {
         eprintln!("lez-rln wallet: paying from the configured account {configured}");
         return Ok(configured);
     }
 
     let recorded = home.join(PAYER_FILE);
-    if let Ok(raw) = std::fs::read_to_string(&recorded) {
-        let id = raw.trim().trim_matches('"').to_ascii_lowercase();
-        if crate::hex_to_bytes32(&id).is_some() {
-            eprintln!("lez-rln wallet: paying from {id} (recorded)");
-            return Ok(id);
+    match std::fs::read_to_string(&recorded) {
+        Ok(raw) => {
+            let id = raw.trim().trim_matches('"').to_ascii_lowercase();
+            if crate::hex::hex_to_bytes32(&id).is_some() {
+                eprintln!("lez-rln wallet: paying from {id} (recorded)");
+                return Ok(id);
+            }
+            return Err(format!(
+                "{} does not contain a 32-byte hex account id",
+                recorded.display()
+            ));
         }
-        return Err(format!(
-            "{} does not contain a 32-byte hex account id",
-            recorded.display()
-        ));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {}: {e}", recorded.display())),
     }
 
     let mut out = ffi::Bytes32::default();
     // SAFETY: a live handle and an out struct we own.
     let rc = unsafe { ffi::wallet_ffi_create_account_public(handle.0, &raw mut out) };
     if rc != ffi::SUCCESS {
-        return Err(format!("deriving a payer account failed (code {rc})"));
+        return Err(format!(
+            "deriving a payer account failed ({})",
+            ffi::describe(rc)
+        ));
     }
-    // Derivation alone does not persist; without this the account is gone on
-    // the next open and nothing can sign for it.
-    save(handle);
+    save(handle)?;
     let id = bytes_to_hex(&out.data);
-    std::fs::write(&recorded, &id)
-        .map_err(|e| format!("write {}: {e}", recorded.display()))?;
+    std::fs::write(&recorded, &id).map_err(|e| format!("write {}: {e}", recorded.display()))?;
     eprintln!(
         "lez-rln wallet: derived the payer {id} — it holds nothing until something transfers to it"
     );
     Ok(id)
 }
 
-#[allow(unsafe_code)]
-fn save(handle: &Handle) {
+#[expect(unsafe_code, reason = "core_ffi wallet_ffi_save")]
+fn save(handle: &Handle) -> Result<(), String> {
     // SAFETY: a live handle.
     let rc = unsafe { ffi::wallet_ffi_save(handle.0) };
     if rc != ffi::SUCCESS {
-        eprintln!("lez-rln wallet: save failed (code {rc})");
+        return Err(format!("saving the wallet failed ({})", ffi::describe(rc)));
     }
+    Ok(())
 }
 
-/// Catch the wallet up to the head.
-///
-/// The wallet serves no reads while a sync runs, but during bring-up nothing
-/// is being served yet — handlers wait on `SETTLED` — so this takes the whole
-/// range in one call.
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "core_ffi block height and sync")]
 fn sync(handle: &Handle) -> Result<u64, String> {
     let mut head: u64 = 0;
     // SAFETY: a live handle and a valid out-pointer.
     let rc = unsafe { ffi::wallet_ffi_get_current_block_height(handle.0, &raw mut head) };
     if rc != ffi::SUCCESS {
-        return Err(format!("chain head unavailable (code {rc})"));
+        return Err(format!("chain head unavailable ({})", ffi::describe(rc)));
     }
     // SAFETY: a live handle.
     let rc = unsafe { ffi::wallet_ffi_sync_to_block(handle.0, head) };
     if rc != ffi::SUCCESS {
-        return Err(format!("sync to {head} failed (code {rc})"));
+        return Err(format!("sync to {head} failed ({})", ffi::describe(rc)));
     }
     Ok(head)
 }
@@ -1152,14 +1403,8 @@ fn cstring(path: &Path) -> Result<CString, String> {
     CString::new(path.to_string_lossy().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The config this module writes for a home it provisions itself. The shape
-/// mirrors what `tools/deployments/stage.sh` emits and what the membership
-/// module's `provision_wallet_home` writes, so a home staged by either is
-/// readable here and vice versa.
 fn wallet_config_json(sequencer: &str) -> String {
     serde_json::json!({
-        // v0.3.1 reads `sequencer`, v0.2.5-v0.3.0 `sequencers`, the rc6-era
-        // wallet the flat field. None denies unknown fields, so all ride along.
         "sequencer": { "sequencer_addr": sequencer },
         "sequencer_addr": sequencer,
         "sequencers": [{ "sequencer_addr": sequencer }],
@@ -1168,19 +1413,15 @@ fn wallet_config_json(sequencer: &str) -> String {
         "seq_poll_max_retries": 10,
         "seq_block_poll_max_amount": 100,
         "gas_limit": GAS_LIMIT,
-        // The default is 100 sequential probes per sequencer, which blocks the
-        // open for minutes against a slow chain. One sequencer, 3 probes.
         "multi_sequencer_client_config": { "distribution_limit": 1, "calibration_limit": 3 },
     })
     .to_string()
 }
 
-/// The wallet, once bring-up has settled. `None` means unusable, and the
-/// caller reports the same empty string `lez_core` used to return.
-fn wallet(who: &str) -> Option<Arc<RwLock<Handle>>> {
+fn wallet(who: &str) -> Option<&'static Handle> {
     let mut state = lock(&STATE);
     loop {
-        match &state.readiness {
+        match &*state {
             Readiness::Ready => break,
             Readiness::Failed(reason) => {
                 eprintln!("{who}: wallet unavailable: {reason}");
@@ -1198,177 +1439,234 @@ fn wallet(who: &str) -> Option<Arc<RwLock<Handle>>> {
             }
         }
     }
-    state.wallet.clone()
-    // The state lock is released here, before the caller's call runs.
+    WALLET.get().map(|published| &published.handle)
 }
 
-/// Decode a base58 account id to 64 hex chars; empty string on failure. Needs
-/// no wallet, so it answers before bring-up has finished — which matters,
-/// because the fee payer is resolved on the register path.
-pub(crate) fn account_id_from_base58(id: &str) -> String {
-    match base58::decode32(id.trim()) {
-        Some(bytes) => bytes_to_hex(&bytes),
-        None => {
-            eprintln!("account_id_from_base58: {id} is not a base58 account id");
-            String::new()
-        }
+pub(crate) enum AccountRead {
+    Present(Vec<([u8; 32], Vec<u8>)>),
+    Absent,
+    Error,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "reads core_ffi FfiAccount::actor_states slices before wallet_ffi_free_account_data"
+)]
+unsafe fn decode_actor_states(account: &ffi::Account) -> Vec<([u8; 32], Vec<u8>)> {
+    let states: &[ffi::ActorState] =
+        if account.actor_states.is_null() || account.actor_states_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees non-null `actor_states` points to `actor_states_len`
+            // initialized `ActorState` entries valid for the duration of this call.
+            unsafe { std::slice::from_raw_parts(account.actor_states, account.actor_states_len) }
+        };
+    let mut out = Vec::with_capacity(states.len());
+    for state in states {
+        let data: &[u8] = if state.data.is_null() || state.data_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees non-null `state.data` points to `state.data_len` bytes
+            // valid for the duration of this call.
+            unsafe { std::slice::from_raw_parts(state.data, state.data_len) }
+        };
+        out.push((state.program.data, data.to_vec()));
     }
+    out
 }
 
-/// Public account state as the JSON `{nonce, shards: {<program hex>: <data
-/// hex>}}`. LEZ v0.3.0 shards an account's data by owning program; the native
-/// balance is the shard of the native token program (`[0; 32]`), a 16-byte LE
-/// u128. Empty string on failure.
-#[allow(unsafe_code)]
-pub(crate) fn get_account_public(account_id_hex: &str) -> String {
-    let Some(bytes) = crate::hex_to_bytes32(account_id_hex) else {
-        eprintln!("get_account_public: {account_id_hex} is not 32-byte hex");
-        return String::new();
+#[expect(
+    unsafe_code,
+    reason = "core_ffi account read; views and frees the library-owned buffers"
+)]
+pub(crate) fn read_account(account_id: &[u8; 32]) -> AccountRead {
+    let Some(wallet) = wallet("read_account") else {
+        return AccountRead::Error;
     };
-    let Some(wallet) = wallet("get_account_public") else {
-        return String::new();
-    };
-    let guard = wallet.read().unwrap_or_else(|p| p.into_inner());
-    let id = ffi::Bytes32 { data: bytes };
+    let id = ffi::Bytes32 { data: *account_id };
     let mut account = ffi::Account::default();
     // SAFETY: a live handle, a stack id alive across the call, and an out
     // struct we own.
     let rc =
-        unsafe { ffi::wallet_ffi_get_account_public(guard.0, &raw const id, &raw mut account) };
+        unsafe { ffi::wallet_ffi_get_account_public(wallet.0, &raw const id, &raw mut account) };
+    if rc == ffi::ACCOUNT_NOT_FOUND {
+        return AccountRead::Absent;
+    }
     if rc != ffi::SUCCESS {
-        eprintln!("get_account_public({account_id_hex}): code {rc}");
-        return String::new();
-    }
-    // SAFETY: on success the library hands back a shard array it owns, valid
-    // for `shards_len` entries, each pointing at `data_len` bytes, until
-    // `wallet_ffi_free_account_data`.
-    let shards: &[ffi::Shard] = if account.shards.is_null() || account.shards_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(account.shards, account.shards_len) }
-    };
-    let mut map = serde_json::Map::new();
-    for shard in shards {
-        let data: &[u8] = if shard.data.is_null() || shard.data_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(shard.data, shard.data_len) }
-        };
-        map.insert(
-            bytes_to_hex(&shard.program.data),
-            serde_json::Value::String(bytes_to_hex(data)),
+        eprintln!(
+            "read_account({}): {}",
+            bytes_to_hex(account_id),
+            ffi::describe(rc)
         );
+        return AccountRead::Error;
     }
-    let out = serde_json::json!({
-        "nonce": u128::from_le_bytes(account.nonce.data).to_string(),
-        "shards": map,
-    })
-    .to_string();
+    // SAFETY: on success the library owns `account.actor_states` and each entry's `data` until
+    // `wallet_ffi_free_account_data` below, and `decode_actor_states` copies everything out first.
+    let out = unsafe { decode_actor_states(&account) };
     // SAFETY: the struct the call just filled, freed exactly once.
     unsafe { ffi::wallet_ffi_free_account_data(&raw mut account) };
-    out
+    AccountRead::Present(out)
 }
 
-/// One account a transaction mentions: the account, whether it signs, and the
-/// program whose shard of it the transaction selects (`[0; 32]` hex for the
-/// native balance).
+pub(crate) enum MentionKind {
+    Signer,
+    NoSign,
+    Pda { program: [u8; 32], seed: [u8; 32] },
+}
+
 pub(crate) struct Mention {
-    pub(crate) account_hex: String,
-    pub(crate) signs: bool,
-    pub(crate) shard_program_hex: String,
+    pub(crate) account: [u8; 32],
+    pub(crate) program: [u8; 32],
+    pub(crate) kind: MentionKind,
 }
 
-/// Submit a generic public transaction, answering the JSON
-/// `{success, tx_hash, error}` shape the module already parses.
-///
-/// `program_hex` is the program's header account id: on LEZ v0.3.0 a program
-/// lives at a keyed account its deployer created, not at a hash of its code.
-#[allow(unsafe_code)]
+impl Mention {
+    fn to_ffi(&self) -> ffi::AccountMention {
+        let identity = match &self.kind {
+            MentionKind::Signer => ffi::AccountIdentity::public(self.account, ffi::KIND_PUBLIC),
+            MentionKind::NoSign => {
+                ffi::AccountIdentity::public(self.account, ffi::KIND_PUBLIC_NO_SIGN)
+            }
+            MentionKind::Pda { program, seed } => {
+                ffi::AccountIdentity::public_pda(*program, *seed, self.account)
+            }
+        };
+        ffi::AccountMention {
+            identity,
+            program_account_id: ffi::Bytes32 { data: self.program },
+            authorizes: matches!(self.kind, MentionKind::Signer),
+            address_openings: std::ptr::null(),
+            address_openings_size: 0,
+        }
+    }
+}
+
+fn send_error(rc: i32) -> String {
+    match rc {
+        ffi::PAYER_CANNOT_FUND => {
+            "insufficient_balance: the payer cannot cover the fee reserve (\"Incorrect fee\")"
+                .to_owned()
+        }
+        ffi::KEY_NOT_FOUND => {
+            "no_signing_key: the wallet holds no key for a signing account".to_owned()
+        }
+        ffi::INVALID_ACCOUNT_ID => {
+            "pda_mismatch: a PDA mention's account id is not derived from its program and seed"
+                .to_owned()
+        }
+        ffi::NETWORK_ERROR => "sequencer: the transaction was not accepted".to_owned(),
+        ffi::WOULD_REVERT => {
+            "would_revert: the transaction reverts when simulated, so it was not sent".to_owned()
+        }
+        other => format!("wallet: {}", ffi::describe(other)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SendResult {
+    error: String,
+    success: bool,
+    tx_hash: String,
+}
+
+impl SendResult {
+    pub(crate) fn accepted(self) -> Result<Self, String> {
+        if self.success && !self.tx_hash.is_empty() {
+            return Ok(self);
+        }
+        if !self.error.is_empty() {
+            return Err(self.error);
+        }
+        Err(if self.success {
+            "no tx_hash in the send reply"
+        } else {
+            "send failed"
+        }
+        .to_string())
+    }
+
+    pub(crate) fn into_tx_hash(self) -> String {
+        self.tx_hash
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_value(self)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "core_ffi send; reads and frees the library-owned result"
+)]
 pub(crate) fn send_generic_public_transaction(
     mentions: &[Mention],
-    instruction: &[u8],
-    program_hex: &str,
+    root: usize,
+    message: &[u8],
     payer_account_id_hex: &str,
-) -> String {
-    let mut ffi_mentions = Vec::with_capacity(mentions.len());
-    for m in mentions {
-        let Some(account) = crate::hex_to_bytes32(&m.account_hex) else {
-            eprintln!("send_generic_public_transaction: {} is not 32-byte hex", m.account_hex);
-            return String::new();
-        };
-        let Some(shard) = crate::hex_to_bytes32(&m.shard_program_hex) else {
-            eprintln!(
-                "send_generic_public_transaction: shard program {} is not 32-byte hex",
-                m.shard_program_hex
-            );
-            return String::new();
-        };
-        ffi_mentions.push(ffi::AccountMention {
-            identity: ffi::AccountIdentity::public(account, m.signs),
-            program_account_id: ffi::Bytes32 { data: shard },
-        });
+) -> Option<SendResult> {
+    if root >= mentions.len() {
+        eprintln!(
+            "send_generic_public_transaction: root mention {root} is past the {} mentions",
+            mentions.len()
+        );
+        return None;
     }
-    let Some(program) = crate::hex_to_bytes32(program_hex) else {
-        eprintln!("send_generic_public_transaction: program {program_hex} is not 32-byte hex");
-        return String::new();
-    };
-    let program_account_id = ffi::Bytes32 { data: program };
+    let ffi_mentions: Vec<ffi::AccountMention> = mentions.iter().map(Mention::to_ffi).collect();
 
-    // Empty means self-pay, matching the lez_core contract.
     let payer = if payer_account_id_hex.trim().is_empty() {
         None
     } else {
-        match crate::hex_to_bytes32(payer_account_id_hex) {
+        match crate::hex::hex_to_bytes32(payer_account_id_hex) {
             Some(bytes) => Some(ffi::Bytes32 { data: bytes }),
             None => {
                 eprintln!(
                     "send_generic_public_transaction: payer {payer_account_id_hex} is not \
                      32-byte hex"
                 );
-                return String::new();
+                return None;
             }
         }
     };
     let payer_ptr = payer.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
 
-    let Some(wallet) = wallet("send_generic_public_transaction") else {
-        return String::new();
-    };
-    let guard = wallet.read().unwrap_or_else(|p| p.into_inner());
+    let wallet = wallet("send_generic_public_transaction")?;
     let mut result = ffi::TransactionResult::default();
-    // SAFETY: a live handle; mentions, instruction and payer all outlive the
-    // call; the out struct is ours.
-    let rc = unsafe {
-        // One submission at a time; see SEND_LOCK.
+    let rc = {
         let _serialized = lock(&SEND_LOCK);
-        ffi::wallet_ffi_send_generic_public_transaction(
-            guard.0,
-            ffi_mentions.as_ptr(),
-            ffi_mentions.len(),
-            instruction.as_ptr(),
-            instruction.len(),
-            program_account_id,
-            payer_ptr,
-            &raw mut result,
-        )
+        // SAFETY: a live handle; mentions, message and payer all outlive the call;
+        // the out struct is ours.
+        unsafe {
+            ffi::wallet_ffi_send_generic_public_transaction(
+                wallet.0,
+                ffi_mentions.as_ptr(),
+                ffi_mentions.len(),
+                root,
+                message.as_ptr(),
+                message.len(),
+                payer_ptr,
+                &raw mut result,
+            )
+        }
     };
     if rc != ffi::SUCCESS {
-        eprintln!("send_generic_public_transaction failed: code {rc}");
+        let error = send_error(rc);
+        eprintln!("send_generic_public_transaction failed: {error}");
         // SAFETY: freeing the out struct is the library's contract whether or
         // not the call filled it.
         unsafe { ffi::wallet_ffi_free_transaction_result(&raw mut result) };
-        return serde_json::json!({
-            "success": false,
-            "tx_hash": "",
-            "error": format!("wallet_ffi error {rc}"),
-        })
-        .to_string();
+        return Some(SendResult {
+            error,
+            success: false,
+            tx_hash: String::new(),
+        });
     }
-    // SAFETY: on success tx_hash is null or a null-terminated string the
-    // library owns until the free below.
     let tx_hash = if result.tx_hash.is_null() {
         String::new()
     } else {
+        // SAFETY: non-null (checked above); a null-terminated string the library owns until the
+        // free below.
         unsafe { std::ffi::CStr::from_ptr(result.tx_hash) }
             .to_string_lossy()
             .into_owned()
@@ -1377,103 +1675,91 @@ pub(crate) fn send_generic_public_transaction(
     // SAFETY: the struct the call just filled, freed exactly once.
     unsafe { ffi::wallet_ffi_free_transaction_result(&raw mut result) };
 
-    serde_json::json!({ "error": "", "success": success, "tx_hash": tx_hash }).to_string()
+    Some(SendResult {
+        error: String::new(),
+        success,
+        tx_hash,
+    })
 }
 
-/// Derive a fresh public account in this module's own wallet and persist it,
-/// returning it as 64 hex chars. Empty string on failure.
-///
-/// Derivation is deterministic from the wallet's seed, so this hands back the
-/// next slot rather than a random one; a caller that needs an account nothing
-/// has claimed on-chain yet checks the balance and asks again. It lives here
-/// The account this module signs and pays with, or "" before bring-up settles.
-pub(crate) fn payer_hex() -> String {
-    lock(&STATE).payer_hex.clone()
+pub(crate) fn payer_hex() -> &'static str {
+    WALLET
+        .get()
+        .map_or("", |published| published.payer_hex.as_str())
 }
 
-/// Live NATIVE balance of `account_hex`, or of this module's payer when empty.
-///
-/// `None` means the question could not be answered — the wallet is not up, the
-/// id is malformed, or the sequencer did not reply. That is deliberately not
-/// zero: a caller deciding whether it can afford to register would read an
-/// unreachable chain as "broke" and give up permanently.
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "core_ffi wallet_ffi_get_balance")]
 pub(crate) fn native_balance(account_hex: &str) -> Option<(String, u128)> {
     let id_hex = if account_hex.trim().is_empty() {
-        payer_hex()
+        payer_hex().to_owned()
     } else {
-        account_hex.trim().to_ascii_lowercase()
+        crate::hex::canonical_account_hex(account_hex)?
     };
     if id_hex.is_empty() {
         eprintln!("native_balance: no account given and no payer resolved yet");
         return None;
     }
-    let bytes = crate::hex_to_bytes32(&id_hex)?;
+    let bytes = crate::hex::hex_to_bytes32(&id_hex)?;
     let wallet = wallet("native_balance")?;
-    let guard = wallet.read().unwrap_or_else(|p| p.into_inner());
     let id = ffi::Bytes32 { data: bytes };
     let mut out = [0u8; 16];
     // SAFETY: a live handle, an id we own, and a 16-byte out buffer. is_public
     // is true because a balance a program can charge is a public one.
-    let rc = unsafe { ffi::wallet_ffi_get_balance(guard.0, &raw const id, true, &raw mut out) };
+    let rc = unsafe { ffi::wallet_ffi_get_balance(wallet.0, &raw const id, true, &raw mut out) };
     if rc != ffi::SUCCESS {
-        eprintln!("native_balance: {id_hex} read failed (code {rc})");
+        eprintln!(
+            "native_balance: {id_hex} read failed ({})",
+            ffi::describe(rc)
+        );
         return None;
     }
     Some((id_hex, u128::from_le_bytes(out)))
 }
 
-/// What the module can say about its wallet without one being open — the read
-/// a consumer uses to tell "still coming up" from "broken".
 pub(crate) fn status_json() -> String {
-    // Read before `STATE` is taken: see SELECTION's lock order.
     let network = bound_network().unwrap_or_default();
     let state = lock(&STATE);
-    // `state` is the field a consumer branches on, because the distinction
-    // that matters is not ready-or-not but retry-or-give-up: "pending" means
-    // wait, "failed" means waiting longer will not help. `detail` is for a
-    // human reading a log.
-    let (name, detail) = match &state.readiness {
-        Readiness::Ready => ("ready", String::new()),
-        Readiness::Pending(detail) if detail.is_empty() => {
-            ("pending", "opening the wallet".to_owned())
-        }
-        Readiness::Pending(detail) => ("pending", detail.clone()),
-        Readiness::Failed(reason) => ("failed", reason.clone()),
+    let (name, detail) = match &*state {
+        Readiness::Ready => ("ready", ""),
+        Readiness::Pending(detail) if detail.is_empty() => ("pending", "opening the wallet"),
+        Readiness::Pending(detail) => ("pending", detail.as_str()),
+        Readiness::Failed(reason) => ("failed", reason.as_str()),
     };
-    // `payer` is local configuration, never a chain read: this method is what
-    // a consumer polls to tell "coming up" from "broken", so it must not be
-    // able to block or fail on a sequencer round trip. What that account can
-    // afford is get_native_balance's question.
-    // `network` is the recorded binding, "" while unbound or when the home was
-    // configured by its operator (whose network this module cannot name).
+    let (payer, payer_public_key) = WALLET.get().map_or(("", ""), |published| {
+        (
+            published.payer_hex.as_str(),
+            published.payer_public_key.as_str(),
+        )
+    });
     serde_json::json!({
         "detail": detail,
         "network": network,
-        "payer": state.payer_hex,
+        "payer": payer,
+        "payer_public_key": payer_public_key,
         "ready": name == "ready",
         "state": name,
     })
     .to_string()
 }
 
-/// The unit-test binary links no `wallet_ffi`, yet the code above names its
-/// symbols. Define them as a "no wallet" transport — every entry point answers
-/// `WALLET_NOT_INITIALIZED` and the constructors hand back null — so a test
-/// exercises the argument handling above and never reaches a real wallet. The
-/// real symbols come from the library at the final plugin link.
 #[cfg(test)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "test-only link targets for the wallet_ffi symbols; each answers \"no wallet\""
+)]
 mod wallet_ffi_test_transport {
     use super::ffi;
-    use std::ffi::c_char;
+    use std::ffi::{c_char, c_void};
 
     #[no_mangle]
     pub extern "C" fn wallet_ffi_open(
         _c: *const c_char,
         _s: *const c_char,
-    ) -> *mut ffi::WalletHandle {
-        std::ptr::null_mut()
+        _seq: *const c_void,
+        _p: *const c_char,
+        _o: *mut *mut ffi::WalletHandle,
+    ) -> i32 {
+        ffi::NO_WALLET
     }
 
     #[no_mangle]
@@ -1481,12 +1767,25 @@ mod wallet_ffi_test_transport {
         _c: *const c_char,
         _s: *const c_char,
         _p: *const c_char,
+        _seq: *const c_void,
     ) -> ffi::CreateWalletOutput {
         ffi::CreateWalletOutput {
             wallet: std::ptr::null_mut(),
             mnemonic: std::ptr::null_mut(),
         }
     }
+
+    #[no_mangle]
+    pub extern "C" fn wallet_ffi_get_public_account_initial_key(
+        _h: *mut ffi::WalletHandle,
+        _a: *const ffi::Bytes32,
+        _o: *mut ffi::SigningKeyState,
+    ) -> i32 {
+        ffi::NO_WALLET
+    }
+
+    #[no_mangle]
+    pub extern "C" fn primitives_ffi_free_cstring(_s: *mut c_char) {}
 
     #[no_mangle]
     pub extern "C" fn wallet_ffi_save(_h: *mut ffi::WalletHandle) -> i32 {
@@ -1504,9 +1803,11 @@ mod wallet_ffi_test_transport {
     #[no_mangle]
     pub extern "C" fn wallet_ffi_create_account_public(
         _h: *mut ffi::WalletHandle,
-        _o: *mut ffi::Bytes32,
+        o: *mut ffi::Bytes32,
     ) -> i32 {
-        ffi::NO_WALLET
+        // SAFETY: the caller passes an out struct it owns.
+        unsafe { (*o).data = [7; 32] };
+        ffi::SUCCESS
     }
 
     #[no_mangle]
@@ -1532,14 +1833,17 @@ mod wallet_ffi_test_transport {
     pub extern "C" fn wallet_ffi_free_account_data(_a: *mut ffi::Account) {}
 
     #[no_mangle]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the wallet_ffi C signature"
+    )]
     pub extern "C" fn wallet_ffi_send_generic_public_transaction(
         _h: *mut ffi::WalletHandle,
         _am: *const ffi::AccountMention,
         _ams: usize,
-        _i: *const u8,
-        _is: usize,
-        _p: ffi::Bytes32,
+        _root: usize,
+        _m: *const u8,
+        _ms: usize,
         _payer: *const ffi::Bytes32,
         _o: *mut ffi::TransactionResult,
     ) -> i32 {
@@ -1569,13 +1873,12 @@ mod tests {
 
     #[test]
     fn a_base58_payer_resolves_without_a_wallet() {
-        // The conversion is local now, so it answers before bring-up — which
-        // matters, because the fee payer is resolved on the register path.
         assert_eq!(
-            account_id_from_base58("FqNyaKjaeUxjMxJszC88Z6SUUL8pxBgN6qRHC4ZsJjgn"),
-            "dc6857ef4236ef416fb6357c1f9988a7c7558b07492d7284c411b3864a1fccf3"
+            crate::hex::canonical_account_hex("FqNyaKjaeUxjMxJszC88Z6SUUL8pxBgN6qRHC4ZsJjgn")
+                .as_deref(),
+            Some("dc6857ef4236ef416fb6357c1f9988a7c7558b07492d7284c411b3864a1fccf3")
         );
-        assert_eq!(account_id_from_base58("not an account"), "");
+        assert_eq!(crate::hex::canonical_account_hex("not an account"), None);
     }
 
     #[test]
@@ -1585,10 +1888,6 @@ mod tests {
         assert!(s.contains(r#""ready":false"#), "got {s}");
     }
 
-    /// An unreachable sequencer must read as `pending`, never `failed`: the
-    /// state is what a consumer branches on to decide whether to keep waiting,
-    /// and `logos-rln-module`'s provisioning pass abandons a registry for the
-    /// life of the process on `failed`.
     #[test]
     fn a_failed_open_stays_pending_and_says_why() {
         pending("opening the wallet: open /nope/storage.json returned no handle");
@@ -1596,12 +1895,9 @@ mod tests {
         assert!(s.contains(r#""state":"pending""#), "got {s}");
         assert!(s.contains(r#""ready":false"#), "got {s}");
         assert!(s.contains("returned no handle"), "detail is lost: {s}");
-        // Leave the shared state as the other tests expect to find it.
         pending("");
     }
 
-    /// The cadence matters more than the numbers: a retry that stayed at 5s
-    /// would hammer a dead endpoint for as long as the outage lasts.
     #[test]
     fn the_open_retry_backs_off_but_never_stops() {
         assert_eq!(
@@ -1618,43 +1914,182 @@ mod tests {
         );
     }
 
-    fn mention(account_hex: &str, shard_program_hex: &str) -> Mention {
+    fn signer(account: [u8; 32]) -> Mention {
         Mention {
-            account_hex: account_hex.to_string(),
-            signs: true,
-            shard_program_hex: shard_program_hex.to_string(),
+            account,
+            program: [0; 32],
+            kind: MentionKind::Signer,
         }
     }
 
     #[test]
-    fn a_malformed_shard_program_is_refused_before_any_call() {
-        // Returns before touching the wallet, so it holds with none open.
-        let out = send_generic_public_transaction(
-            &[mention(&"ab".repeat(32), "not-hex")],
-            &[1, 2, 3],
-            &"cd".repeat(32),
-            "",
+    fn a_root_index_past_the_mentions_is_refused_before_any_call() {
+        assert_eq!(
+            send_generic_public_transaction(&[signer([0xAB; 32])], 1, &[1, 2, 3], ""),
+            None
         );
-        assert_eq!(out, "");
+        assert_eq!(send_generic_public_transaction(&[], 0, &[1], ""), None);
     }
 
-    // ---------------------------------------------------- network selection
+    #[test]
+    fn a_failed_send_is_not_a_submission() {
+        let sent = |error: &str, success: bool, tx_hash: &str| SendResult {
+            error: error.into(),
+            success,
+            tx_hash: tx_hash.into(),
+        };
+        assert!(sent("", true, "ab12").accepted().is_ok());
+        assert_eq!(
+            sent("key not found", false, "").accepted().unwrap_err(),
+            "key not found"
+        );
+        assert_eq!(sent("", false, "").accepted().unwrap_err(), "send failed");
+        assert_eq!(
+            sent("", true, "").accepted().unwrap_err(),
+            "no tx_hash in the send reply"
+        );
+        assert_eq!(
+            sent("", true, "ab12").to_json(),
+            r#"{"error":"","success":true,"tx_hash":"ab12"}"#
+        );
+        assert_eq!(
+            sent("key not found", false, "").to_json(),
+            r#"{"error":"key not found","success":false,"tx_hash":""}"#
+        );
+    }
 
-    /// A fresh, empty directory per test; removed first so a rerun starts clean.
+    #[test]
+    fn a_pda_mention_is_authority_seed_and_derived_id() {
+        let pda = Mention {
+            account: [0xAA; 32],
+            program: [0xBB; 32],
+            kind: MentionKind::Pda {
+                program: [0xCC; 32],
+                seed: [0xDD; 32],
+            },
+        }
+        .to_ffi();
+        assert_eq!(pda.identity.kind, ffi::KIND_PUBLIC_PDA);
+        assert_eq!(pda.identity.account_id.data, [0xAA; 32]);
+        assert_eq!(pda.identity.authority.data, [0xCC; 32]);
+        assert_eq!(pda.identity.seed.data, [0xDD; 32]);
+        assert_eq!(pda.program_account_id.data, [0xBB; 32]);
+        assert!(!pda.authorizes);
+
+        let signs = signer([0xAB; 32]).to_ffi();
+        assert_eq!(signs.identity.kind, ffi::KIND_PUBLIC);
+        assert_eq!(signs.identity.authority.data, [0; 32]);
+        assert!(signs.authorizes);
+
+        let declared = Mention {
+            account: [1; 32],
+            program: [0; 32],
+            kind: MentionKind::NoSign,
+        }
+        .to_ffi();
+        assert_eq!(declared.identity.kind, ffi::KIND_PUBLIC_NO_SIGN);
+        assert!(!declared.authorizes);
+    }
+
+    #[test]
+    fn send_errors_name_their_kind() {
+        assert!(send_error(ffi::PAYER_CANNOT_FUND).starts_with("insufficient_balance: "));
+        assert!(send_error(ffi::WOULD_REVERT).starts_with("would_revert: "));
+        assert!(send_error(ffi::KEY_NOT_FOUND).starts_with("no_signing_key: "));
+        assert!(send_error(ffi::INVALID_ACCOUNT_ID).starts_with("pda_mismatch: "));
+        assert_eq!(send_error(99), "wallet: code 99 (internal error)");
+    }
+
+    #[test]
+    fn an_initial_key_reads_as_lez_writes_it() {
+        let genesis_key = "00346980052d24464b9669f2bd0cdec4d441c3ff3b358ffcc9477a5247a096f84c";
+        let key = ffi::SigningKeyState {
+            key_type: ffi::KEY_TYPE_SCHNORR,
+            key_commitment: ffi::Bytes32 {
+                data: crate::hex::hex_to_bytes32(&genesis_key[2..]).unwrap(),
+            },
+        };
+        assert_eq!(key_state_text(&key).as_deref(), Some(genesis_key));
+        let unknown = ffi::SigningKeyState { key_type: 1, ..key };
+        assert_eq!(key_state_text(&unknown), None);
+    }
+
+    #[test]
+    fn a_storage_the_wallet_cannot_load_fails_instead_of_waiting() {
+        let storage = Path::new("/home/storage.json");
+        let OpenError::Fatal(why) = open_error(ffi::STORAGE_ERROR, storage) else {
+            panic!("a storage error is retried");
+        };
+        assert!(
+            why.contains("/home/storage.json") && why.contains("another LEZ release"),
+            "{why}"
+        );
+        assert!(
+            why.contains(HOME_ENV) && why.contains("restart the module"),
+            "{why}"
+        );
+        assert!(matches!(
+            open_error(ffi::WRONG_PASSWORD, storage),
+            OpenError::Fatal(_)
+        ));
+        assert!(matches!(
+            open_error(ffi::WALLET_NOT_INITIALIZED, storage),
+            OpenError::Retry(_)
+        ));
+    }
+
+    static PAYER_ENV: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn an_invalid_env_payer_fails_resolution() {
+        let _env = lock(&PAYER_ENV);
+        let home = temp_home("payer-env");
+        std::env::set_var("LEZ_RLN_PAYER", "not an account");
+        let got = resolve_payer(&Handle(std::ptr::null_mut()), &home);
+        std::env::remove_var("LEZ_RLN_PAYER");
+        let err = got.unwrap_err();
+        assert!(err.contains("LEZ_RLN_PAYER"), "got {err}");
+        assert!(!home.join(PAYER_FILE).exists());
+    }
+
+    #[test]
+    fn an_unreadable_payer_record_is_an_error_not_a_new_payer() {
+        let _env = lock(&PAYER_ENV);
+        let home = temp_home("payer-unreadable");
+        std::fs::create_dir(home.join(PAYER_FILE)).unwrap();
+        let err = resolve_payer(&Handle(std::ptr::null_mut()), &home).unwrap_err();
+        assert!(err.starts_with("read "), "got {err}");
+        assert!(err.contains(PAYER_FILE), "got {err}");
+    }
+
+    #[test]
+    fn a_failed_save_records_no_payer() {
+        let _env = lock(&PAYER_ENV);
+        let home = temp_home("payer-save");
+        let err = resolve_payer(&Handle(std::ptr::null_mut()), &home).unwrap_err();
+        assert!(err.contains("saving the wallet failed"), "got {err}");
+        assert!(!home.join(PAYER_FILE).exists());
+    }
+
     fn temp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("lez-rln-wallet-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lez-rln-wallet-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     fn env(sequencer: &str, network: &str) -> EnvView {
-        EnvView { sequencer: sequencer.to_owned(), network: network.to_owned() }
+        EnvView {
+            sequencer: sequencer.to_owned(),
+            network: network.to_owned(),
+        }
     }
 
     fn selector(selection: Selection) -> Selector {
-        Selector { selection, operator_noted: false }
+        Selector {
+            selection,
+            operator_noted: false,
+        }
     }
 
     fn devnet_sequencer() -> String {
@@ -1666,19 +2101,23 @@ mod tests {
         let home = temp_home("plan-adopt");
         std::fs::write(home.join(CONFIG_FILE), "{}").unwrap();
         assert_eq!(
-            plan_home(&home, &env("http://elsewhere/", "devnet")),
+            plan_home(&home, env("http://elsewhere/", "devnet")),
             Plan::Adopt(Binding::Operator)
         );
-        std::fs::write(home.join(NETWORK_FILE), r#"{"network":"devnet","source":"table"}"#)
-            .unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"devnet","source":"table"}"#,
+        )
+        .unwrap();
         assert_eq!(
-            plan_home(&home, &env("", "")),
-            Plan::Adopt(Binding::Recorded { network: "devnet".into(), source: Source::Table })
+            plan_home(&home, env("", "")),
+            Plan::Adopt(Binding::Recorded {
+                network: "devnet".into(),
+                source: Source::Table
+            })
         );
-        // A marker that does not parse must not read as "operator": that
-        // would switch the network check off without a word.
         std::fs::write(home.join(NETWORK_FILE), "garbage").unwrap();
-        assert!(matches!(plan_home(&home, &env("", "")), Plan::Failed(_)));
+        assert!(matches!(plan_home(&home, env("", "")), Plan::Failed(_)));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1686,14 +2125,20 @@ mod tests {
     fn plan_provisions_from_the_sequencer_labelled_or_not() {
         let home = temp_home("plan-seq");
         assert_eq!(
-            plan_home(&home, &env("http://seq/", "")),
-            Plan::Provision { sequencer: "http://seq/".into(), binding: Binding::Operator }
-        );
-        assert_eq!(
-            plan_home(&home, &env("http://seq/", "testnet")),
+            plan_home(&home, env("http://seq/", "")),
             Plan::Provision {
                 sequencer: "http://seq/".into(),
-                binding: Binding::Recorded { network: "testnet".into(), source: Source::Env },
+                binding: Binding::Operator
+            }
+        );
+        assert_eq!(
+            plan_home(&home, env("http://seq/", "testnet")),
+            Plan::Provision {
+                sequencer: "http://seq/".into(),
+                binding: Binding::Recorded {
+                    network: "testnet".into(),
+                    source: Source::Env
+                },
             }
         );
         let _ = std::fs::remove_dir_all(&home);
@@ -1703,29 +2148,35 @@ mod tests {
     fn plan_looks_a_bare_network_up_in_the_table() {
         let home = temp_home("plan-net");
         assert_eq!(
-            plan_home(&home, &env("", "devnet")),
+            plan_home(&home, env("", "devnet")),
             Plan::Provision {
                 sequencer: devnet_sequencer(),
-                binding: Binding::Recorded { network: "devnet".into(), source: Source::Table },
+                binding: Binding::Recorded {
+                    network: "devnet".into(),
+                    source: Source::Table
+                },
             }
         );
-        let Plan::Failed(reason) = plan_home(&home, &env("", "nosuch")) else {
+        let Plan::Failed(reason) = plan_home(&home, env("", "nosuch")) else {
             panic!("an unknown network must fail");
         };
         assert!(reason.contains("unknown network 'nosuch'"), "{reason}");
-        assert!(reason.contains("devnet"), "the refusal lists what is known: {reason}");
+        assert!(
+            reason.contains("devnet"),
+            "the refusal lists what is known: {reason}"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// Nothing configured is a wait, not a failure: the membership module's
-    /// provisioning abandons a registry for good on `failed`, and the registry
-    /// id it is about to send can still name the network.
     #[test]
     fn plan_with_nothing_configured_awaits_selection() {
         let home = temp_home("plan-await");
-        assert_eq!(plan_home(&home, &env("", "")), Plan::AwaitSelection);
+        assert_eq!(plan_home(&home, env("", "")), Plan::AwaitSelection);
         let mut sel = selector(Selection::Unresolved);
-        assert_eq!(apply_plan(&mut sel, home.clone(), Plan::AwaitSelection), Action::Await);
+        assert_eq!(
+            apply_plan(&mut sel, home.clone(), Plan::AwaitSelection),
+            Action::Await
+        );
         assert!(matches!(sel.selection, Selection::Awaiting(_)));
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1734,15 +2185,21 @@ mod tests {
     fn a_sequencer_labelled_with_a_network_writes_the_marker() {
         let home = temp_home("env-marker");
         let mut sel = selector(Selection::Unresolved);
-        let plan = plan_home(&home, &env("http://seq/", "devnet"));
-        assert_eq!(apply_plan(&mut sel, home.clone(), plan), Action::Start(home.clone()));
+        let plan = plan_home(&home, env("http://seq/", "devnet"));
+        assert_eq!(
+            apply_plan(&mut sel, home.clone(), plan),
+            Action::Start(home.clone())
+        );
         assert_eq!(
             std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap(),
             wallet_config_json("http://seq/")
         );
         assert_eq!(
             read_marker(&home).unwrap(),
-            Some(Binding::Recorded { network: "devnet".into(), source: Source::Env })
+            Some(Binding::Recorded {
+                network: "devnet".into(),
+                source: Source::Env
+            })
         );
         let (reply, _) = select_network(&mut sel, "devnet");
         assert!(reply.accepted);
@@ -1781,13 +2238,33 @@ mod tests {
         );
         assert_eq!(
             read_marker(&home).unwrap(),
-            Some(Binding::Recorded { network: "devnet".into(), source: Source::Table })
+            Some(Binding::Recorded {
+                network: "devnet".into(),
+                source: Source::Table
+            })
         );
-        // Bound now: a repeat is accepted and starts nothing new.
         let (again, action) = select_network(&mut sel, "devnet");
         assert!(again.accepted);
         assert_eq!(action, Action::None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_shipped_table_knows_the_testnet_and_refuses_the_devnet() {
+        let shipped = networks::shipped();
+        let testnet = networks::find(&shipped, "testnet").expect("testnet");
+        assert_eq!(testnet.sequencer, "https://testnet.lez.logos.co/");
+        assert_eq!(testnet.registries.len(), 2);
+        assert!(networks::find(&shipped, "devnet").is_none());
+        let known: Vec<&str> = shipped.iter().map(|n| n.reference.as_str()).collect();
+        assert_eq!(
+            unknown_network("devnet", &known),
+            "unknown network 'devnet' (known: testnet); set LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"
+        );
+        assert_eq!(
+            unknown_network("devnet", &[]),
+            "unknown network 'devnet' (known: none); set LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"
+        );
     }
 
     #[test]
@@ -1796,12 +2273,23 @@ mod tests {
         let mut sel = selector(Selection::Awaiting(home.clone()));
         let (reply, action) = select_network(&mut sel, "nosuch");
         assert!(!reply.accepted && !reply.retry, "{reply:?}");
-        assert!(reply.detail.contains("unknown network 'nosuch' (known: devnet"), "{}", reply.detail);
-        assert!(reply.detail.contains("LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"));
+        assert!(
+            reply
+                .detail
+                .contains("unknown network 'nosuch' (known: devnet"),
+            "{}",
+            reply.detail
+        );
+        assert!(reply
+            .detail
+            .contains("LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"));
         assert_eq!(action, Action::None);
         assert!(!home.join(CONFIG_FILE).exists());
         assert!(!home.join(NETWORK_FILE).exists());
-        assert!(matches!(sel.selection, Selection::Awaiting(_)), "still selectable");
+        assert!(
+            matches!(sel.selection, Selection::Awaiting(_)),
+            "still selectable"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1814,7 +2302,9 @@ mod tests {
         assert!(!reply.accepted && !reply.retry);
         assert_eq!(reply.network, "devnet");
         assert!(
-            reply.detail.contains("is bound to network devnet; refusing to re-point it to testnet"),
+            reply
+                .detail
+                .contains("is bound to network devnet; refusing to re-point it to testnet"),
             "{}",
             reply.detail
         );
@@ -1824,7 +2314,10 @@ mod tests {
     #[test]
     fn an_operator_home_accepts_any_network() {
         let home = temp_home("select-operator");
-        let mut sel = selector(Selection::Bound { home: home.clone(), binding: Binding::Operator });
+        let mut sel = selector(Selection::Bound {
+            home: home.clone(),
+            binding: Binding::Operator,
+        });
         for reference in ["devnet", "testnet", "anything"] {
             let (reply, action) = select_network(&mut sel, reference);
             assert!(reply.accepted, "{reference}: {reply:?}");
@@ -1836,8 +2329,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A home configured after bring-up looked (a staged home dropped in) is
-    /// adopted byte for byte; use_network never overwrites a config.
     #[test]
     fn an_existing_config_is_left_byte_identical() {
         let home = temp_home("select-keep");
@@ -1848,7 +2339,10 @@ mod tests {
         assert!(reply.accepted);
         assert_eq!(reply.source, "operator");
         assert_eq!(action, Action::Start(home.clone()));
-        assert_eq!(std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap(), staged);
+        assert_eq!(
+            std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap(),
+            staged
+        );
         assert!(!home.join(NETWORK_FILE).exists());
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1864,8 +2358,10 @@ mod tests {
     #[test]
     fn the_sequencer_is_read_from_either_config_shape() {
         let seq = devnet_sequencer();
-        assert_eq!(sequencer_of_config(&wallet_config_json(&seq)), Some(seq.clone()));
-        // A flat-only config (the rc6-era shape) still names it.
+        assert_eq!(
+            sequencer_of_config(&wallet_config_json(&seq)),
+            Some(seq.clone())
+        );
         let flat = serde_json::json!({ "sequencer_addr": seq }).to_string();
         assert_eq!(sequencer_of_config(&flat), Some(seq));
         assert_eq!(sequencer_of_config(r#"{"sequencers":[]}"#), None);
@@ -1874,19 +2370,254 @@ mod tests {
     }
 
     #[test]
-    fn status_carries_the_network_field() {
+    fn status_carries_the_network_and_payer_key_fields() {
         let s = status_json();
         assert!(s.contains(r#""network":"#), "got {s}");
+        assert!(s.contains(r#""payer_public_key":"#), "got {s}");
     }
 
     #[test]
-    fn a_malformed_program_id_is_refused_before_any_call() {
-        let out = send_generic_public_transaction(
-            &[mention(&"ab".repeat(32), &"00".repeat(32))],
-            &[1, 2, 3],
-            "not-hex",
-            "",
+    fn a_malformed_payer_is_refused_before_any_call() {
+        let out = send_generic_public_transaction(&[signer([0xAB; 32])], 0, &[1, 2, 3], "not-hex");
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn table_home_updates_stale_sequencer_and_preserves_storage_and_extra_fields() {
+        let home = temp_home("table-stale-seq");
+        let stale_url = "http://209.38.241.182:3240/";
+        let expected = networks::network("testnet").unwrap().sequencer.clone();
+        assert_ne!(
+            normalize_sequencer_url(stale_url),
+            normalize_sequencer_url(&expected)
         );
-        assert_eq!(out, "");
+        let initial = serde_json::json!({
+            "sequencer": { "sequencer_addr": stale_url, "extra_nested": true },
+            "sequencer_addr": stale_url,
+            "sequencers": [{ "sequencer_addr": stale_url }],
+            "custom_keep": 42,
+        })
+        .to_string();
+        std::fs::write(home.join(CONFIG_FILE), &initial).unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("storage.json"), "wallet-keys-sentinel").unwrap();
+
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, home.clone(), plan),
+            Action::Start(home.clone())
+        );
+
+        let updated_raw = std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap();
+        let updated: serde_json::Value = serde_json::from_str(&updated_raw).unwrap();
+        assert_eq!(updated["sequencer_addr"], expected);
+        assert_eq!(updated["sequencer"]["sequencer_addr"], expected);
+        assert_eq!(updated["sequencer"]["extra_nested"], true);
+        assert_eq!(updated["sequencers"][0]["sequencer_addr"], expected);
+        assert_eq!(updated["custom_keep"], 42);
+        assert_eq!(sequencer_of_config(&updated_raw), Some(expected));
+        assert_eq!(
+            std::fs::read_to_string(home.join("storage.json")).unwrap(),
+            "wallet-keys-sentinel",
+            "wallet keys/storage must never be touched"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn table_home_with_matching_sequencer_is_left_byte_identical() {
+        let home = temp_home("table-same-seq");
+        let expected = networks::network("testnet").unwrap().sequencer.clone();
+        let without_slash = expected.trim_end_matches('/');
+        let staged = format!(r#"{{"sequencer_addr":"{without_slash}","kept":1}}"#);
+        std::fs::write(home.join(CONFIG_FILE), &staged).unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, home.clone(), plan),
+            Action::Start(home.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap(),
+            staged
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn table_home_adopted_via_use_network_reconciles_stale_sequencer() {
+        let home = temp_home("table-use-network-stale");
+        let stale_url = "http://209.38.241.182:3240/";
+        let expected = networks::network("testnet").unwrap().sequencer.clone();
+        std::fs::write(home.join(CONFIG_FILE), wallet_config_json(stale_url)).unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+
+        let mut sel = selector(Selection::Awaiting(home.clone()));
+        let (reply, action) = select_network(&mut sel, "testnet");
+        assert!(reply.accepted, "{reply:?}");
+        assert_eq!(reply.source, "table");
+        assert_eq!(action, Action::Start(home.clone()));
+        let updated_raw = std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap();
+        assert_eq!(sequencer_of_config(&updated_raw), Some(expected));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn env_and_operator_homes_never_overwrite_custom_sequencer() {
+        // 1. source: "env" home labelled with a table network name keeps its custom sequencer.
+        let env_home = temp_home("env-custom-seq");
+        let custom = wallet_config_json("http://custom-seq:3040/");
+        std::fs::write(env_home.join(CONFIG_FILE), &custom).unwrap();
+        std::fs::write(
+            env_home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"env"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&env_home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, env_home.clone(), plan),
+            Action::Start(env_home.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(env_home.join(CONFIG_FILE)).unwrap(),
+            custom
+        );
+        let _ = std::fs::remove_dir_all(&env_home);
+
+        // 2. Operator home (no network.json) keeps its custom sequencer.
+        let op_home = temp_home("op-custom-seq");
+        let op_cfg = r#"{"sequencer_addr":"http://operator-seq:3040/","custom":true}"#;
+        std::fs::write(op_home.join(CONFIG_FILE), op_cfg).unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&op_home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, op_home.clone(), plan),
+            Action::Start(op_home.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(op_home.join(CONFIG_FILE)).unwrap(),
+            op_cfg
+        );
+        let _ = std::fs::remove_dir_all(&op_home);
+    }
+
+    #[test]
+    fn table_home_with_unknown_network_or_corrupt_config_fails_fast() {
+        // 1. Retired/unknown table network fails fast instead of retrying forever.
+        let retired = temp_home("table-retired-net");
+        std::fs::write(
+            retired.join(CONFIG_FILE),
+            wallet_config_json("http://old-retired:3040/"),
+        )
+        .unwrap();
+        std::fs::write(
+            retired.join(NETWORK_FILE),
+            r#"{"network":"retired-net","source":"table"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&retired, env("", ""));
+        let Action::Fail(reason) = apply_plan(&mut sel, retired.clone(), plan) else {
+            panic!("retired table network must fail fast");
+        };
+        assert!(reason.contains("retired-net"), "{reason}");
+        assert!(matches!(sel.selection, Selection::Failed(_)));
+        let (reply, _) = select_network(&mut sel, "retired-net");
+        assert!(!reply.accepted && !reply.retry);
+        let _ = std::fs::remove_dir_all(&retired);
+
+        // 2. Corrupt (non-JSON) wallet_config.json on a table home fails fast.
+        let corrupt = temp_home("table-corrupt-cfg");
+        std::fs::write(corrupt.join(CONFIG_FILE), "not json").unwrap();
+        std::fs::write(
+            corrupt.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&corrupt, env("", ""));
+        let Action::Fail(reason) = apply_plan(&mut sel, corrupt.clone(), plan) else {
+            panic!("corrupt config must fail fast");
+        };
+        assert!(reason.contains("not valid JSON"), "{reason}");
+        let _ = std::fs::remove_dir_all(&corrupt);
+
+        // 3. Non-object JSON wallet_config.json on a table home fails fast.
+        let non_obj = temp_home("table-non-object-cfg");
+        std::fs::write(non_obj.join(CONFIG_FILE), "[]").unwrap();
+        std::fs::write(
+            non_obj.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&non_obj, env("", ""));
+        let Action::Fail(reason) = apply_plan(&mut sel, non_obj.clone(), plan) else {
+            panic!("non-object config must fail fast");
+        };
+        assert!(reason.contains("expected a JSON object"), "{reason}");
+        let _ = std::fs::remove_dir_all(&non_obj);
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "constructs stack-backed FfiAccount/FfiActorState to test decode_actor_states"
+    )]
+    fn actor_states_decoding_reads_programs_and_handles_empty_or_null() {
+        let empty = ffi::Account::default();
+        // SAFETY: empty account has null pointer and len 0.
+        assert!(unsafe { decode_actor_states(&empty) }.is_empty());
+
+        let payload_a = [0xdeu8, 0xad, 0xbe, 0xef];
+        let payload_b = [0x01u8, 0x02];
+        let entries = [
+            ffi::ActorState {
+                program: ffi::Bytes32 { data: [0x11; 32] },
+                data: payload_a.as_ptr(),
+                data_len: payload_a.len(),
+            },
+            ffi::ActorState {
+                program: ffi::Bytes32 { data: [0x22; 32] },
+                data: std::ptr::null(),
+                data_len: 0,
+            },
+            ffi::ActorState {
+                program: ffi::Bytes32 { data: [0x33; 32] },
+                data: payload_b.as_ptr(),
+                data_len: payload_b.len(),
+            },
+        ];
+        let account = ffi::Account {
+            actor_states: entries.as_ptr(),
+            actor_states_len: entries.len(),
+            nonce: ffi::U128::default(),
+        };
+        // SAFETY: `entries`, `payload_a`, and `payload_b` live on the stack across the call.
+        let decoded = unsafe { decode_actor_states(&account) };
+        assert_eq!(
+            decoded,
+            vec![
+                ([0x11; 32], payload_a.to_vec()),
+                ([0x22; 32], Vec::new()),
+                ([0x33; 32], payload_b.to_vec()),
+            ]
+        );
     }
 }

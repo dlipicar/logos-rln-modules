@@ -182,11 +182,12 @@ when defined(posix):
   let statusRequest = encode(LezRlnWalletStatusRequest()).get
 
   proc registration(commitment: string): seq[byte] =
-    ## A registration of `commitment` in one registry, from one named payer.
+    ## A registration of `commitment` in one registry, paying from the module's own payer (empty
+    ## `payer_account_id`: since v6.3.2 a foreign payer is refused immediately as unauthorized_payer).
     encode(
       LezRlnRegisterMemberRequest(
         config_account_id: repeat("aa", 32),
-        payer_account_id: repeat("bb", 32),
+        payer_account_id: "",
         id_commitment_hex: commitment,
         rate_limit: 1,
       )
@@ -275,6 +276,25 @@ when defined(posix):
     conforms("register_member", r)
     let rf = failureOf(LezRlnRegisterMemberResponse, r)
     need(rf.code.kind == LezRlnFailureCodeKind.Failed, $rf.code.kind)
+    # Since v6.3.2, a foreign payer_account_id is refused immediately with unauthorized_payer.
+    let fp = m.call(
+      "register_member",
+      encode(
+        LezRlnRegisterMemberRequest(
+          config_account_id: repeat("aa", 32),
+          payer_account_id: repeat("bb", 32),
+          id_commitment_hex: repeat("01", 32),
+          rate_limit: 1,
+        )
+      ).get,
+    )
+    conforms("register_member", fp)
+    let fpf = failureOf(LezRlnRegisterMemberResponse, fp)
+    need(
+      fpf.code.kind == LezRlnFailureCodeKind.Failed and
+        fpf.detail.isSome and fpf.detail.get.startsWith("unauthorized_payer:"),
+      $fpf,
+    )
     m.stop()
 
   childCase "a request outside the contract never reaches the crate":
@@ -643,7 +663,7 @@ when defined(posix):
 
     test "condition 3: the crate's empty reply answers failed":
       let c = run("failed: the crate's empty reply")
-      check c.passed and c.censusHolds({"get_fee_state": 1, "register_member": 1})
+      check c.passed and c.censusHolds({"get_fee_state": 1, "register_member": 2})
 
     test "a request outside the contract is invalid params":
       let c = run("a request outside the contract never reaches the crate")

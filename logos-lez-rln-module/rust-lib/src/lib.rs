@@ -1,78 +1,38 @@
-//! liblogos_lez_rln_module — the LEZ RLN registry provider.
-//!
-//! Serves the membership stack's chain access: registry reads (roots, merkle
-//! proofs, membership PDA + lifecycle state, registry bounds), the Register
-//! tx, and the faucet funding flow (claim_tokens / get_token_balance). The
-//! chain logic lives in-crate (`mod rln_core`, plain Rust — no C ABI), and
-//! wallet access goes through the SDK's `PluginProxy` to the wallet module
-//! (`lez_core`) with per-call timeouts (60s reads, 180s registration tx)
-//! via `call_json_async_with_timeout` — no raw `lp_*` ABI in this crate.
-//!
-//! Identity and credential generation live in the membership
-//! module (secrets never cross the module wire); this module only ever sees
-//! the public id_commitment.
-//!
-//! Concurrency is "multi" (metadata.json, since 2.1.0): handlers run on Qt
-//! worker threads and overlap, so one wallet round-trip stuck in a slow
-//! sequencer read no longer wedges every other call. Every handler reaches
-//! the wallet through the ASYNC call plus a channel wait (`wallet_call`): the
-//! SDK delivers the reply from the module's Qt event loop, so the worker only
-//! blocks on its channel and the loop stays free. The synchronous twin is
-//! never used from a worker — it would marshal onto the main thread and
-//! serialize every in-flight call behind one nested wait.
-
-// Author code is unsafe-free: every outbound call goes through the SDK's
-// safe `PluginProxy`. Three sites are exempted from `deny(unsafe_code)`, all
-// of them C-ABI boundaries rather than logic: the generated module-impl
-// scaffold, the install hook it resolves by linkage, and the test-only link
-// stubs that stand in for the host's `lp_*` symbols.
 #![deny(unsafe_code)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-
 mod base58;
 mod fee_state;
+mod hex;
 mod networks;
 mod rln_core;
 mod wallet;
+use hex::hex_to_bytes32;
 use rln_core as native;
 use rln_core::{bytes_to_hex, RlnRegisterPlan};
 
-// Live-registry integration tests (env-gated, read-only): see the module's
-// header for the LEZ_RLN_TESTNET_TESTS gate and deployment selection.
 #[cfg(test)]
 mod testnet_tests;
 
 mod logos_module;
 
-/// Lock a mutex, recovering the guard from a poisoned lock (a panicked
-/// handler must not wedge every later one).
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// In-flight registration dedup: one `(reply, inserted_at)` entry per
-/// membership PDA this session; callers after the first get the first
-/// submission's reply. Delivery fires register_member on two paths within
-/// seconds, the on-chain pre-check cannot see a submission still confirming
-/// (60-90s on testnet), and a duplicate Register submit poisons the gifter
-/// wallet's nonce sequence for the whole confirmation window.
-///
-/// The key is the membership PDA hex — the canonical `(tree_id,
-/// id_commitment)` identity — NOT the raw caller strings: equivalent but
-/// differently-formatted inputs (`0xAB..` vs `ab..`, base58 vs 64-hex) must
-/// land in the same slot.
-type RegInFlightMap = std::collections::HashMap<String, (String, Instant)>;
+type RegInFlightMap = std::collections::HashMap<[u8; 32], (RegisterReply, Instant)>;
 
 static REG_IN_FLIGHT: std::sync::LazyLock<Mutex<RegInFlightMap>> =
     std::sync::LazyLock::new(|| Mutex::new(RegInFlightMap::new()));
 
-/// A submission that never applies on-chain must be re-submittable in the
-/// same session, so entries expire; 300s still covers both the seconds-apart
-/// double-fire and the 60-90s testnet confirmation delay.
 const REG_IN_FLIGHT_TTL: Duration = Duration::from_secs(300);
+
+fn can_afford(balance: u128, price: u128, reserve: u128) -> bool {
+    balance >= price.saturating_add(reserve)
+}
 
 fn reg_in_flight<R>(f: impl FnOnce(&mut RegInFlightMap) -> R) -> R {
     let mut map = lock(&REG_IN_FLIGHT);
@@ -80,144 +40,79 @@ fn reg_in_flight<R>(f: impl FnOnce(&mut RegInFlightMap) -> R) -> R {
     f(&mut map)
 }
 
-
-// ------------------------------------------------------------------- helpers
-
-/// Trim whitespace and strip an optional 0x/0X prefix.
-fn strip_hex_prefix(s: &str) -> &str {
-    let trimmed = s.trim();
-    trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed)
+fn resolve_account(id: &str) -> Option<[u8; 32]> {
+    let account = hex::account_id_bytes(id);
+    if account.is_none() {
+        eprintln!("{id} is neither 32-byte hex nor a base58 account id");
+    }
+    account
 }
 
-/// Trims whitespace, strips an optional 0x/0X prefix, requires an even
-/// number of hex digits and (when expected_len is given) an exact decoded
-/// length.
-fn hex_to_bytes(hex: &str, expected_len: Option<usize>) -> Option<Vec<u8>> {
-    let digits = strip_hex_prefix(hex);
-    if !digits.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = digits.as_bytes();
-    let mut out = Vec::with_capacity(digits.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    if let Some(expected) = expected_len {
-        if out.len() != expected {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-fn hex_to_bytes32(hex: &str) -> Option<[u8; 32]> {
-    hex_to_bytes(hex, Some(32)).map(|v| {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&v);
-        out
-    })
-}
-
-/// 64-hex (with optional 0x) passes through; anything else goes to the
-/// wallet's account_id_from_base58 with the ORIGINAL untrimmed id. Empty
-/// string on failure.
 fn resolve_account_id(id: &str) -> String {
-    let stripped = strip_hex_prefix(id);
-    if stripped.len() == 64 {
-        return stripped.to_string();
-    }
-    wallet::account_id_from_base58(id)
+    resolve_account(id)
+        .map(|account| bytes_to_hex(&account))
+        .unwrap_or_default()
 }
 
-/// The native token program's id: the shard key of an account's native
-/// balance (LEZ v0.3.0 `NATIVE_TOKEN_PROGRAM_ID`).
 const NATIVE_TOKEN_PROGRAM: [u8; 32] = [0; 32];
 
-/// Tri-state fetch: Present / legitimately Absent (no such shard, or an empty
-/// one) / Error (RPC failure, malformed JSON or hex). Logs nothing.
 enum FetchOutcome {
     Present(Vec<u8>),
     Absent,
     Error,
 }
 
-/// Every shard of an account as `(program, data)`, or `None` when the read
-/// failed. An account that does not exist reads as no shards.
-///
-/// LEZ v0.3.0 shards an account's data by owning program, so "the account's
-/// data" is no longer one thing: callers name the program whose shard they
-/// mean.
-fn fetch_shards(account_id_hex: &str) -> Option<Vec<([u8; 32], Vec<u8>)>> {
-    let json = wallet::get_account_public(account_id_hex);
-    if json.is_empty() {
-        return None;
+fn fetch_actor_states(account_id: &[u8; 32]) -> Option<Vec<([u8; 32], Vec<u8>)>> {
+    match wallet::read_account(account_id) {
+        wallet::AccountRead::Present(states) => Some(states),
+        wallet::AccountRead::Absent => Some(Vec::new()),
+        wallet::AccountRead::Error => None,
     }
-    let doc = serde_json::from_str::<serde_json::Value>(&json).ok()?;
-    let shards = doc.as_object()?.get("shards")?.as_object()?;
-    let mut out = Vec::with_capacity(shards.len());
-    for (program_hex, data) in shards {
-        let program = hex_to_bytes32(program_hex)?;
-        let data = hex_to_bytes(data.as_str()?, None)?;
-        out.push((program, data));
-    }
-    Some(out)
 }
 
-fn fetch_shard_tri_state(account_id_hex: &str, program: &[u8; 32]) -> FetchOutcome {
-    let Some(shards) = fetch_shards(account_id_hex) else {
+fn fetch_shard_tri_state(account_id: &[u8; 32], program: &[u8; 32]) -> FetchOutcome {
+    let Some(states) = fetch_actor_states(account_id) else {
         return FetchOutcome::Error;
     };
-    match shards.into_iter().find(|(p, _)| p == program) {
+    match states.into_iter().find(|(p, _)| p == program) {
         Some((_, data)) if !data.is_empty() => FetchOutcome::Present(data),
         _ => FetchOutcome::Absent,
     }
 }
 
-/// Some(data) only for a populated shard; logs nothing. Used where "not yet
-/// present" is an expected state — today only register_member's idempotency
-/// pre-check.
-fn fetch_shard_quiet(account_id_hex: &str, program: &[u8; 32]) -> Option<Vec<u8>> {
-    match fetch_shard_tri_state(account_id_hex, program) {
+fn fetch_shard_quiet(account_id: &[u8; 32], program: &[u8; 32]) -> Option<Vec<u8>> {
+    match fetch_shard_tri_state(account_id, program) {
         FetchOutcome::Present(data) => Some(data),
         _ => None,
     }
 }
 
-/// Loud fetch of one program's shard: logs each failure mode.
-fn fetch_shard(account_id_hex: &str, program: &[u8; 32], who: &str) -> Option<Vec<u8>> {
-    match fetch_shard_tri_state(account_id_hex, program) {
+fn fetch_shard(account_id: &[u8; 32], program: &[u8; 32], who: &str) -> Option<Vec<u8>> {
+    match fetch_shard_tri_state(account_id, program) {
         FetchOutcome::Present(data) => Some(data),
         FetchOutcome::Absent => {
             eprintln!(
-                "{who}: {account_id_hex} has no shard of program {}",
+                "{who}: {} holds no state of program {}",
+                bytes_to_hex(account_id),
                 bytes_to_hex(program)
             );
             None
         }
         FetchOutcome::Error => {
-            eprintln!("{who}: reading {account_id_hex} failed");
+            eprintln!("{who}: reading {} failed", bytes_to_hex(account_id));
             None
         }
     }
 }
 
-/// The resolved config and the two program ids every on-chain entry point
-/// needs: the registration program (the config's owner, and the program every
-/// PDA hangs off) and the merkle program (whose shard of `tree_main` holds the
-/// tree, and which `Register` claims).
 struct RlnConfigContext {
+    config_account: [u8; 32],
     config_data: Vec<u8>,
     registration_program: [u8; 32],
     merkle_program: [u8; 32],
 }
 
-/// Why a config account cannot serve as a registry here. `status` is the
-/// machine-readable kind check_registry reports; `detail` says it for a person.
+#[derive(Debug)]
 struct RegistryProblem {
     status: &'static str,
     detail: String,
@@ -230,39 +125,42 @@ impl RegistryProblem {
 }
 
 fn resolve_config_context(config_account_id: &str, who: &str) -> Option<RlnConfigContext> {
-    config_context(config_account_id)
-        .map_err(|p| eprintln!("{who}: {}", p.detail))
-        .ok()
+    logged_context(
+        config_account(config_account_id).and_then(|config| config_context(&config)),
+        who,
+    )
 }
 
-fn config_context(config_account_id: &str) -> Result<RlnConfigContext, RegistryProblem> {
-    let config_hex = resolve_account_id(config_account_id);
-    if config_hex.is_empty() {
-        return Err(RegistryProblem::new(
+fn logged_context(
+    context: Result<RlnConfigContext, RegistryProblem>,
+    who: &str,
+) -> Option<RlnConfigContext> {
+    context.map_err(|p| eprintln!("{who}: {}", p.detail)).ok()
+}
+
+fn config_account(config_account_id: &str) -> Result<[u8; 32], RegistryProblem> {
+    resolve_account(config_account_id).ok_or_else(|| {
+        RegistryProblem::new(
             "invalid",
             format!("'{config_account_id}' is not an account id"),
-        ));
-    }
-    if let Some(reason) = network_conflict(wallet::bound_network().as_deref(), &config_hex) {
-        return Err(RegistryProblem::new("network_conflict", reason));
-    }
-    let Some(shards) = fetch_shards(&config_hex) else {
+        )
+    })
+}
+
+fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem> {
+    let config_hex = bytes_to_hex(config);
+    let binding = wallet::home_binding();
+    let expected = validate_config_for_binding(&binding, &config_hex)?;
+    let Some(states) = fetch_actor_states(config) else {
         return Err(RegistryProblem::new(
             "unreachable",
             format!("could not read config account {config_hex} from the sequencer"),
         ));
     };
-    // On LEZ v0.3.0 a program's id is the header account its deployer created,
-    // not derivable from anything a registry id carries. The config is the
-    // registration program's PDA and holds exactly one program shard — that
-    // program's — so its shard key IS the registration program id. A native
-    // balance shard (someone sent it tokens) is not a program and is skipped.
-    let mut program_shards = shards
+    let mut program_shards = states
         .into_iter()
         .filter(|(p, data)| *p != NATIVE_TOKEN_PROGRAM && !data.is_empty());
     let Some((registration_program, config_data)) = program_shards.next() else {
-        // What a reset zone looks like: the URL still answers, every account
-        // is gone. The same answer for a registry that never existed here.
         return Err(RegistryProblem::new(
             "not_deployed",
             format!(
@@ -274,19 +172,14 @@ fn config_context(config_account_id: &str) -> Result<RlnConfigContext, RegistryP
     if program_shards.next().is_some() {
         return Err(RegistryProblem::new(
             "unexpected_layout",
-            format!("config account {config_hex} holds more than one program shard"),
+            format!("config account {config_hex} holds more than one program's state"),
         ));
     }
-    // The one place a config account is admitted, and so the one place its
-    // generation is checked. Every field below is read by byte offset and
-    // ConfigState carries no version discriminator, so a config from another
-    // program generation does not fail to decode — it decodes to a plausible
-    // wrong treasury and a plausible wrong price. Length is the only signal.
     if config_data.len() != native::CONFIG_STATE_SIZE {
         return Err(RegistryProblem::new(
             "wrong_generation",
             format!(
-                "config shard is {} bytes, expected {} — this is a config from a different \
+                "config state is {} bytes, expected {} — this is a config from a different \
                  program generation, not a short read",
                 config_data.len(),
                 native::CONFIG_STATE_SIZE,
@@ -295,94 +188,312 @@ fn config_context(config_account_id: &str) -> Result<RlnConfigContext, RegistryP
     }
     let merkle_program =
         native::config_field_32(&config_data, native::CONFIG_OFFSET_MERKLE_PROGRAM_ID);
+    let allowed_env = match std::env::var("LEZ_RLN_ALLOWED_PROGRAMS") {
+        Ok(val) => Some(val),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(RegistryProblem::new(
+                "network_conflict",
+                "LEZ_RLN_ALLOWED_PROGRAMS is not valid UTF-8".to_owned(),
+            ));
+        }
+    };
+    verify_config_context(
+        config,
+        &registration_program,
+        &merkle_program,
+        &config_data,
+        expected,
+        allowed_env.as_deref(),
+    )?;
     Ok(RlnConfigContext {
+        config_account: *config,
         config_data,
         registration_program,
         merkle_program,
     })
 }
 
-/// Why a config account must not be read through this wallet, if it must not.
-///
-/// A home bound to one network cannot serve a registry the table places on
-/// another: the account either does not exist there or, worse, is someone
-/// else's. Only a recorded binding is checked — an operator-configured home
-/// has no network name to compare — and only a config the table knows, since
-/// an unlisted registry may well live on the bound chain.
-fn network_conflict(bound: Option<&str>, config_hex: &str) -> Option<String> {
-    let bound = bound?;
-    let listed = networks::network_of_config(config_hex)?;
-    (listed.reference != bound).then(|| {
-        format!(
-            "config account {config_hex} is on network {}, but this wallet is bound to {bound}",
-            listed.reference
-        )
-    })
+fn validate_config_for_binding(
+    binding: &wallet::HomeBinding,
+    config_hex: &str,
+) -> Result<Option<&'static networks::Registry>, RegistryProblem> {
+    let listed = networks::registry_of_config(config_hex);
+    match binding {
+        wallet::HomeBinding::Recorded {
+            network,
+            source: wallet::Source::Table,
+        } => match listed {
+            None => Err(RegistryProblem::new(
+                "network_conflict",
+                format!("config account {config_hex} is not listed for table network {network}"),
+            )),
+            Some((net, _)) if net.reference != *network => Err(RegistryProblem::new(
+                "network_conflict",
+                format!(
+                    "config account {config_hex} is on network {}, but this wallet is bound to {network}",
+                    net.reference
+                ),
+            )),
+            Some((_, reg)) => Ok(Some(reg)),
+        },
+        wallet::HomeBinding::Recorded {
+            network,
+            source: wallet::Source::Env,
+        } => match listed {
+            Some((net, _)) if net.reference != *network => Err(RegistryProblem::new(
+                "network_conflict",
+                format!(
+                    "config account {config_hex} is on network {}, but this wallet is bound to {network}",
+                    net.reference
+                ),
+            )),
+            Some((_, reg)) => Ok(Some(reg)),
+            None => Ok(None),
+        },
+        wallet::HomeBinding::Operator
+        | wallet::HomeBinding::Unresolved
+        | wallet::HomeBinding::Awaiting
+        | wallet::HomeBinding::Failed => Ok(listed.map(|(_, reg)| reg)),
+    }
 }
 
-/// The account that pays a transaction's fee, as 32-byte hex, or empty to let
-/// the wallet charge the signing account.
-///
-/// v0.2.5 charges every public transaction, and the fee is reserved from a
-/// *native* balance. A freshly created holding has tokens and no native
-/// balance at all, so making the signer pay means a registration is refused
-/// before it runs, with only "Incorrect fee" to say why.
-///
-/// `LEZ_RLN_PAYER` names a funded account the wallet already holds a key for —
-/// the same variable the host tools use. It accepts base58 or hex, since the
-/// tooling that mints the payer prints base58 and the wallet interface wants
-/// hex. Unset means self-pay, which is right wherever the signing account is
-/// itself funded.
-/// `LEZ_RLN_PAYER` as 64-hex, or "" when unset. Read at bring-up to decide the
-/// module's payer; `fee_payer_hex` is what every send actually uses.
-pub(crate) fn fee_payer_env_hex() -> String {
-    let Ok(raw) = std::env::var("LEZ_RLN_PAYER") else {
-        return String::new();
+fn validate_program_allowlist(
+    raw_env: Option<&str>,
+    registration_program: &[u8; 32],
+    merkle_program: &[u8; 32],
+) -> Result<(), RegistryProblem> {
+    let Some(raw) = raw_env else {
+        return Ok(());
     };
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return String::new();
+    if raw.trim().is_empty() {
+        return Err(RegistryProblem::new(
+            "network_conflict",
+            "LEZ_RLN_ALLOWED_PROGRAMS is set but empty".to_owned(),
+        ));
     }
-    if hex_to_bytes32(raw).is_some() {
-        return raw.to_ascii_lowercase();
+    let mut allowed = Vec::new();
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(RegistryProblem::new(
+                "network_conflict",
+                format!("LEZ_RLN_ALLOWED_PROGRAMS contains an empty entry in '{raw}'"),
+            ));
+        }
+        if let Some((reg_raw, merkle_raw)) = entry.split_once(':') {
+            let (reg_str, merkle_str) = (reg_raw.trim(), merkle_raw.trim());
+            let Some(reg) = (!reg_str.is_empty())
+                .then(|| hex::account_id_bytes(reg_str))
+                .flatten()
+            else {
+                return Err(RegistryProblem::new(
+                    "network_conflict",
+                    format!(
+                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' has an invalid registration program id"
+                    ),
+                ));
+            };
+            let Some(merkle) = (!merkle_str.is_empty())
+                .then(|| hex::account_id_bytes(merkle_str))
+                .flatten()
+            else {
+                return Err(RegistryProblem::new(
+                    "network_conflict",
+                    format!(
+                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' has an invalid merkle program id"
+                    ),
+                ));
+            };
+            allowed.push((reg, Some(merkle)));
+        } else {
+            let Some(reg) = hex::account_id_bytes(entry) else {
+                return Err(RegistryProblem::new(
+                    "network_conflict",
+                    format!(
+                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' is not a valid 32-byte program id"
+                    ),
+                ));
+            };
+            allowed.push((reg, None));
+        }
     }
-    let resolved = wallet::account_id_from_base58(raw);
-    if resolved.is_empty() {
-        eprintln!("LEZ_RLN_PAYER is neither 32-byte hex nor a base58 account id: {raw}");
+    if allowed.iter().any(|(reg, merkle)| {
+        reg == registration_program && merkle.is_none_or(|m| m == *merkle_program)
+    }) {
+        Ok(())
+    } else {
+        Err(RegistryProblem::new(
+            "network_conflict",
+            format!(
+                "programs (registration {}, merkle {}) are not allowed by LEZ_RLN_ALLOWED_PROGRAMS",
+                bytes_to_hex(registration_program),
+                bytes_to_hex(merkle_program)
+            ),
+        ))
     }
-    resolved
 }
 
-/// The account a transaction declares as its fee payer.
-///
-/// Empty used to mean "self-pay by the signer", which was right when the
-/// signer was a token holding that held no native balance and something else
-/// had to pay. The signer now IS the payer, so the fallback is the account the
-/// wallet resolved at bring-up — configured, imported or derived.
-fn fee_payer_hex() -> String {
-    let configured = fee_payer_env_hex();
-    if !configured.is_empty() {
-        return configured;
+fn verify_config_context(
+    config: &[u8; 32],
+    registration_program: &[u8; 32],
+    merkle_program: &[u8; 32],
+    config_data: &[u8],
+    expected: Option<&networks::Registry>,
+    allowed_env: Option<&str>,
+) -> Result<(), RegistryProblem> {
+    let derived_config = native::config_account_id(config_data, registration_program)
+        .map_err(|e| RegistryProblem::new("unexpected_layout", e))?;
+    if derived_config != *config {
+        return Err(RegistryProblem::new(
+            "unexpected_layout",
+            "config account does not match derived config PDA".to_owned(),
+        ));
     }
+    if let Some(expected) = expected {
+        let parse_expected = |label: &str, raw: &str| -> Result<[u8; 32], RegistryProblem> {
+            hex::canonical_account_hex(raw)
+                .and_then(|canonical| hex_to_bytes32(&canonical))
+                .ok_or_else(|| {
+                    RegistryProblem::new(
+                        "unexpected_layout",
+                        format!("listed {label} '{raw}' is not a valid 32-byte account id"),
+                    )
+                })
+        };
+        let expected_reg =
+            parse_expected("registration_program_id", &expected.registration_program_id)?;
+        if *registration_program != expected_reg {
+            return Err(RegistryProblem::new(
+                "unexpected_layout",
+                format!(
+                    "config account {} is owned by registration program {}, expected listed {}",
+                    bytes_to_hex(config),
+                    bytes_to_hex(registration_program),
+                    bytes_to_hex(&expected_reg)
+                ),
+            ));
+        }
+        let expected_merkle = parse_expected("merkle_program_id", &expected.merkle_program_id)?;
+        if *merkle_program != expected_merkle {
+            return Err(RegistryProblem::new(
+                "unexpected_layout",
+                format!(
+                    "config account {} references merkle program {}, expected listed {}",
+                    bytes_to_hex(config),
+                    bytes_to_hex(merkle_program),
+                    bytes_to_hex(&expected_merkle)
+                ),
+            ));
+        }
+        let expected_tree_id = parse_expected("tree_id", &expected.tree_id)?;
+        let actual_tree_id =
+            native::config_field_32(config_data, native::CONFIG_OFFSET_TREE_ID);
+        if actual_tree_id != expected_tree_id {
+            return Err(RegistryProblem::new(
+                "unexpected_layout",
+                format!(
+                    "config account {} has tree_id {}, expected listed {}",
+                    bytes_to_hex(config),
+                    bytes_to_hex(&actual_tree_id),
+                    bytes_to_hex(&expected_tree_id)
+                ),
+            ));
+        }
+    }
+    validate_program_allowlist(allowed_env, registration_program, merkle_program)
+}
+
+// [SPEC AUTHORITY] Under logos-core-nim, method-level caller authorization is enforced by
+// logosd's Capability Authority before reaching `logos_module.rs`, so upstream's legacy Qt
+// caller-name header check (`logos_rust_sdk::current_caller_json`) is omitted here.
+fn check_payer_arg(payer_account_id: &str, own_payer: &str) -> Result<(), String> {
+    if payer_account_id.trim().is_empty() {
+        return Ok(());
+    }
+    let resolved = resolve_account_id(payer_account_id);
+    if resolved.is_empty() || own_payer.is_empty() || resolved != own_payer {
+        return Err(
+            "unauthorized_payer: register_member only pays from the module's own payer".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+const MAX_SESSION_REGISTRATIONS_ENV: &str = "LEZ_RLN_MAX_SESSION_REGISTRATIONS";
+
+static SESSION_REGISTRATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_session_reg_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(text) => text.parse::<u64>().map(Some).map_err(|_| {
+            format!(
+                "invalid_session_cap: {MAX_SESSION_REGISTRATIONS_ENV} must be a non-negative \
+                 integer (got '{text}')"
+            )
+        }),
+    }
+}
+
+fn try_reserve_session_reg_slot(
+    counter: &AtomicU64,
+    raw_env: Option<&str>,
+) -> Result<bool, String> {
+    let Some(cap) = parse_session_reg_cap(raw_env)? else {
+        return Ok(false);
+    };
+    loop {
+        let current = counter.load(Ordering::SeqCst);
+        if current >= cap {
+            return Err(format!(
+                "session_registration_cap_reached: submitted {current} registration(s) this \
+                 session (limit {cap} via {MAX_SESSION_REGISTRATIONS_ENV})"
+            ));
+        }
+        if counter
+            .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+}
+
+fn release_session_reg_slot(counter: &AtomicU64, reserved: bool) {
+    if !reserved {
+        return;
+    }
+    loop {
+        let current = counter.load(Ordering::SeqCst);
+        let next = current.saturating_sub(1);
+        if counter
+            .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn fee_payer_hex() -> &'static str {
     wallet::payer_hex()
 }
 
-/// Submit one public transaction through the module's own wallet. `None` =
-/// failed, already logged.
 fn send_generic_tx(
     who: &str,
-    mentions: Vec<wallet::Mention>,
-    instruction: Vec<u8>,
-    program_hex: String,
-    payer_hex: String,
-) -> Option<String> {
-    let send_result =
-        wallet::send_generic_public_transaction(&mentions, &instruction, &program_hex, &payer_hex);
-    if send_result.is_empty() {
-        eprintln!("{who}: transaction failed");
-        return None;
+    mentions: &[wallet::Mention],
+    root: usize,
+    message: &[u8],
+    payer_hex: &str,
+) -> Result<wallet::SendResult, String> {
+    let accepted = wallet::send_generic_public_transaction(mentions, root, message, payer_hex)
+        .ok_or_else(|| "no reply from the wallet".to_string())
+        .and_then(wallet::SendResult::accepted);
+    if let Err(why) = &accepted {
+        eprintln!("{who}: transaction failed: {why}");
     }
-    Some(send_result)
+    accepted
 }
 
 fn derive_register_plan(
@@ -390,21 +501,32 @@ fn derive_register_plan(
     id_commitment: &[u8; 32],
     who: &str,
 ) -> Option<RlnRegisterPlan> {
-    let tree_main_hex = match native::tree_main_account_id(&ctx.config_data, &ctx.registration_program) {
-        Ok(id) => bytes_to_hex(&id),
+    let tree_main = match native::tree_main_account_id(&ctx.config_data, &ctx.registration_program)
+    {
+        Ok(id) => id,
         Err(e) => {
             eprintln!("{who}: derive tree main failed: {e}");
             return None;
         }
     };
-    let tree_main_data = fetch_shard(&tree_main_hex, &ctx.merkle_program, who)?;
+    let tree_main_data = fetch_shard(&tree_main, &ctx.merkle_program, who)?;
     match native::register_plan(
         &ctx.config_data,
         &tree_main_data,
         &ctx.registration_program,
         id_commitment,
     ) {
-        Ok(plan) => Some(plan),
+        Ok(plan) => {
+            if plan.config_account_id != ctx.config_account {
+                eprintln!(
+                    "{who}: derived config PDA {} does not match config account {}",
+                    bytes_to_hex(&plan.config_account_id),
+                    bytes_to_hex(&ctx.config_account)
+                );
+                return None;
+            }
+            Some(plan)
+        }
         Err(e) => {
             eprintln!("{who}: register_plan failed: {e}");
             None
@@ -412,26 +534,16 @@ fn derive_register_plan(
     }
 }
 
-/// CLOCK_50's timestamp, from the clock program's shard of the clock account —
-/// the chain time the registry judges lifecycles by and `Register` claims.
-fn chain_now_ms(who: &str) -> Option<u64> {
-    let clock_hex = bytes_to_hex(&rln_layouts::CLOCK_50_ACCOUNT_ID_BYTES);
-    let data = fetch_shard(&clock_hex, &rln_layouts::clock_program_account_id(), who)?;
-    match native::decode_clock_timestamp_ms(&data) {
-        Ok(ts) => Some(ts),
-        Err(e) => {
-            eprintln!("{who}: clock decode error: {e}");
-            None
-        }
+fn chain_time_ms(who: &str) -> Option<u64> {
+    let time = fee_state::head_block_timestamp_ms();
+    if time.is_none() {
+        eprintln!("{who}: chain time unavailable");
     }
+    time
 }
 
-/// The leaf index of a membership that exists, from the tree.
-///
-/// On LEZ v0.3.0 the merkle program assigns the slot as the registration
-/// applies and the membership record does not keep it, so the index is found
-/// by looking the member's leaf up in the tree. `None` (logged) when the tree
-/// cannot be read or does not hold the leaf — never a guess.
+const CHAIN_TIME_SLACK_MS: u64 = 5_000;
+
 fn membership_leaf_index(
     ctx: &RlnConfigContext,
     membership: &rln_layouts::MembershipState,
@@ -450,8 +562,6 @@ fn membership_leaf_index(
     found
 }
 
-/// The tree's merkle shard — one read, so the roots and every proof built from
-/// it come from the same tree state.
 fn fetch_tree_shard(ctx: &RlnConfigContext, who: &str) -> Option<Vec<u8>> {
     let main = match native::tree_main_account_id(&ctx.config_data, &ctx.registration_program) {
         Ok(id) => id,
@@ -460,7 +570,7 @@ fn fetch_tree_shard(ctx: &RlnConfigContext, who: &str) -> Option<Vec<u8>> {
             return None;
         }
     };
-    fetch_shard(&bytes_to_hex(&main), &ctx.merkle_program, who)
+    fetch_shard(&main, &ctx.merkle_program, who)
 }
 
 fn roots_to_json_array(roots: &[[u8; 32]]) -> serde_json::Value {
@@ -472,35 +582,82 @@ fn roots_to_json_array(roots: &[[u8; 32]]) -> serde_json::Value {
     )
 }
 
-/// Serialize proofs plus the shared `valid_roots` array to the wire JSON.
-/// `serde_json::Value` objects are BTreeMaps, so keys serialize
-/// alphabetically — the frozen wire order (pinned by
-/// `augmented_proofs_match_legacy_string_roundtrip`).
+#[derive(serde::Serialize)]
+struct ProofWithRoots<'a> {
+    depth: u32,
+    leaf: &'a str,
+    leaf_index: u64,
+    path_elements: &'a [String],
+    path_indices: &'a [u8],
+    root: &'a str,
+    valid_roots: &'a serde_json::Value,
+}
+
 fn proofs_with_roots_json(proofs: &[native::ProofJson], roots_array: &serde_json::Value) -> String {
-    let augmented: Vec<serde_json::Value> = proofs
+    let augmented: Vec<ProofWithRoots<'_>> = proofs
         .iter()
-        .map(|p| {
-            let mut obj = match serde_json::to_value(p) {
-                Ok(serde_json::Value::Object(obj)) => obj,
-                _ => serde_json::Map::new(),
-            };
-            obj.insert("valid_roots".to_string(), roots_array.clone());
-            serde_json::Value::Object(obj)
+        .map(|p| ProofWithRoots {
+            depth: p.depth,
+            leaf: &p.leaf,
+            leaf_index: p.leaf_index,
+            path_elements: &p.path_elements,
+            path_indices: &p.path_indices,
+            root: &p.root,
+            valid_roots: roots_array,
         })
         .collect();
-    serde_json::Value::Array(augmented).to_string()
+    serde_json::to_string(&augmented).unwrap_or_default()
 }
 
-/// The `tx_hash` of a send reply (`{success, tx_hash, error}`), or "".
-fn tx_hash_of(send_result: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(send_result)
-        .ok()
-        .and_then(|v| v.get("tx_hash").and_then(|h| h.as_str()).map(str::to_owned))
-        .unwrap_or_default()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Yes;
+
+impl serde::Serialize for Yes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(true)
+    }
 }
 
-/// Build and send one `Register` with claims read from the chain now.
-/// `None` = not submitted, already logged.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+enum RegisterReply {
+    Submitted {
+        leaf_index: u64,
+        pending: Yes,
+        rate_limit: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_result: Option<String>,
+    },
+    AlreadyRegistered {
+        already_registered: Yes,
+        leaf_index: u64,
+    },
+    Refused {
+        error: String,
+    },
+}
+
+impl RegisterReply {
+    fn pending(leaf_index: u64, rate_limit: u64, sent: Option<&wallet::SendResult>) -> Self {
+        Self::Submitted {
+            leaf_index,
+            pending: Yes,
+            rate_limit,
+            tx_result: sent.map(wallet::SendResult::to_json),
+        }
+    }
+
+    fn refused(why: impl Into<String>) -> Self {
+        Self::Refused { error: why.into() }
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::to_value(self)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    }
+}
+
 fn submit_register(
     ctx: &RlnConfigContext,
     plan: &RlnRegisterPlan,
@@ -508,88 +665,68 @@ fn submit_register(
     rate_limit: u64,
     payer_hex: &str,
     who: &str,
-) -> Option<String> {
-    // now_ms is a claim the guest asserts against the clock shard, so it is
-    // read last, just before sending.
-    let now_ms = chain_now_ms(who)?;
-    let instruction = match native::register_build_instruction(plan, id_commitment, rate_limit, now_ms) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("{who}: register_build_instruction failed: {e}");
-            return None;
-        }
-    };
-    // Account order and shard per account must match the guest's Register
-    // (lez-rln methods/guest registration.rs), which asserts both:
-    //   config      registration shard
-    //   tree_main   merkle shard (PDA of the registration program)
-    //   payer       native balance, signs
-    //   treasury    native balance
-    //   clock       CLOCK_50, clock program shard
-    //   membership  registration shard (created)
-    let registration_hex = bytes_to_hex(&ctx.registration_program);
-    let native_hex = bytes_to_hex(&NATIVE_TOKEN_PROGRAM);
-    let mention = |account: &[u8; 32], signs: bool, shard: &str| wallet::Mention {
-        account_hex: bytes_to_hex(account),
-        signs,
-        shard_program_hex: shard.to_string(),
-    };
-    let Some(payer_bytes) = hex_to_bytes32(payer_hex) else {
+) -> Result<wallet::SendResult, String> {
+    if plan.config_account_id != ctx.config_account {
+        eprintln!(
+            "{who}: derived config PDA {} does not match config account {}",
+            bytes_to_hex(&plan.config_account_id),
+            bytes_to_hex(&ctx.config_account)
+        );
+        return Err("config account does not match derived config PDA".to_owned());
+    }
+    let Some(payer) = hex_to_bytes32(payer_hex) else {
         eprintln!("{who}: payer {payer_hex} is not 32-byte hex");
-        return None;
+        return Err(format!("payer {payer_hex} is not 32-byte hex"));
     };
-    let mentions = vec![
-        mention(&plan.config_account_id, false, &registration_hex),
-        mention(&plan.tree_main_account_id, false, &bytes_to_hex(&ctx.merkle_program)),
-        mention(&payer_bytes, true, &native_hex),
-        mention(&plan.treasury_account_id, false, &native_hex),
+    let now_ms = chain_time_ms(who)
+        .ok_or_else(|| "chain time unavailable".to_string())?
+        .saturating_sub(CHAIN_TIME_SLACK_MS);
+    let message =
+        match native::register_build_message(plan, id_commitment, rate_limit, &payer, now_ms) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("{who}: register_build_message failed: {e}");
+                return Err(format!("register_build_message failed: {e}"));
+            }
+        };
+    use wallet::MentionKind::{NoSign, Pda, Signer};
+    let mention = |account: [u8; 32], program: [u8; 32], kind| wallet::Mention {
+        account,
+        program,
+        kind,
+    };
+    let mentions = [
+        mention(plan.config_account_id, ctx.registration_program, NoSign),
         mention(
-            &rln_layouts::CLOCK_50_ACCOUNT_ID_BYTES,
-            false,
-            &bytes_to_hex(&rln_layouts::clock_program_account_id()),
+            plan.membership_account_id,
+            ctx.registration_program,
+            Pda {
+                program: ctx.registration_program,
+                seed: rln_layouts::membership_seed(&plan.tree_id, id_commitment),
+            },
         ),
-        mention(&plan.membership_account_id, false, &registration_hex),
+        mention(plan.tree_main_account_id, plan.merkle_program_id, NoSign),
+        mention(payer, NATIVE_TOKEN_PROGRAM, Signer),
+        mention(plan.treasury_account_id, NATIVE_TOKEN_PROGRAM, NoSign),
     ];
-    send_generic_tx(who, mentions, instruction, registration_hex, fee_payer_hex())
+    send_generic_tx(who, &mentions, 0, &message, fee_payer_hex())
 }
 
-/// How often the watcher looks at the chain, and how many times a reverted
-/// registration is re-sent before the watcher gives up and frees the slot for
-/// a later caller.
 const REG_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const REG_MAX_RESUBMITS: u32 = 5;
+const REG_DROPPED_POLLS: u32 = 60;
 
 struct RegisterWatch {
-    config_account_id: String,
+    config_account: [u8; 32],
     payer_hex: String,
     id_commitment: [u8; 32],
     rate_limit: u64,
-    reg_key: String,
+    reg_key: [u8; 32],
     tx_hash: String,
 }
 
-/// Follow a submitted registration until its membership appears, re-sending it
-/// with fresh claims if it reverted.
-///
-/// On LEZ v0.3.0 a registration whose claims no longer hold (its clock claim
-/// outside the registry's tolerance, a price or duration changed under it) is
-/// still included in a block — charged, with no effect, and nothing sent back
-/// to the submitter. So the fate is read from the chain: the membership
-/// appearing is success; the transaction in a block without it is a revert,
-/// re-planned and re-sent. A transaction the sequencer still holds (deferred on
-/// the block gas cap, which fits one registration per block) is left alone:
-/// re-sending it would race the original, and the loser pays a full
-/// registration's gas for nothing.
-/// Storage bytes a Register declares beside its gas limit when the fee
-/// reserve is sized; the same allowance liblogos_rln_module reserves for.
 const REGISTER_DATA_ALLOWANCE: u128 = 100_000;
 
-/// Everything the guest would refuse that can be known before signing:
-/// rln_core::check_register's argument and capacity checks, and whether the
-/// payer can cover the price plus the fee reserve at the next block's base fee
-/// ceiling (skipped when no fee quote can be had — an outage is not a refusal).
-/// LEZ v0.3.0 has no transaction simulation, so this is the only way to keep a
-/// doomed registration from being signed and charged.
 fn preflight_register(
     ctx: &RlnConfigContext,
     plan: &RlnRegisterPlan,
@@ -597,8 +734,20 @@ fn preflight_register(
     rate_limit: u64,
     payer_hex: &str,
 ) -> Result<(), String> {
-    native::check_register(&ctx.config_data, plan.next_leaf_index, id_commitment, rate_limit)?;
-    let quote: Option<serde_json::Value> = serde_json::from_str(&fee_state::get_fee_state()).ok();
+    native::check_register(
+        &ctx.config_data,
+        plan.next_leaf_index,
+        id_commitment,
+        rate_limit,
+    )?;
+    if let wallet::AccountRead::Absent = wallet::read_account(&plan.treasury_account_id) {
+        return Err(format!(
+            "treasury_missing: the registry's treasury {} does not exist on this chain; run_setup \
+             seeds it",
+            bytes_to_hex(&plan.treasury_account_id)
+        ));
+    }
+    let quote = fee_state::fee_quote();
     let ceiling = |key: &str| {
         quote
             .as_ref()
@@ -606,8 +755,10 @@ fn preflight_register(
             .and_then(serde_json::Value::as_u64)
             .map(u128::from)
     };
-    let (Some(exec), Some(stor)) = (ceiling("next_base_fee_exec_ceiling"), ceiling("next_base_fee_stor_ceiling"))
-    else {
+    let (Some(exec), Some(stor)) = (
+        ceiling("next_base_fee_exec_ceiling"),
+        ceiling("next_base_fee_stor_ceiling"),
+    ) else {
         return Ok(());
     };
     let Some((_, balance)) = wallet::native_balance(payer_hex) else {
@@ -618,7 +769,7 @@ fn preflight_register(
         .saturating_mul(exec)
         .saturating_add(REGISTER_DATA_ALLOWANCE.saturating_mul(stor));
     let needed = price.saturating_add(reserve);
-    if balance < needed {
+    if !can_afford(balance, price, reserve) {
         return Err(format!(
             "insufficient_balance: payer {payer_hex} holds {balance}, a registration needs {needed} \
              ({price} price + {reserve} fee reserve at the next block's base fee ceiling)"
@@ -636,21 +787,105 @@ fn spawn_register_watch(w: RegisterWatch) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResendReason {
+    /// `tx_included` returned `Some(true)` while the membership account is still absent.
+    IncludedReverted,
+    /// `tx_included` returned `Some(false)` for `REG_DROPPED_POLLS` consecutive polls.
+    NotIncluded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchAction {
+    Continue,
+    Resend(ResendReason),
+}
+
+fn watch_poll_step(included: Option<bool>, not_included: &mut u32) -> WatchAction {
+    match included {
+        Some(true) => {
+            *not_included = 0;
+            WatchAction::Resend(ResendReason::IncludedReverted)
+        }
+        Some(false) => {
+            *not_included += 1;
+            if *not_included < REG_DROPPED_POLLS {
+                WatchAction::Continue
+            } else {
+                *not_included = 0;
+                WatchAction::Resend(ResendReason::NotIncluded)
+            }
+        }
+        None => WatchAction::Continue,
+    }
+}
+
+fn resend_reason_log(who: &str, tx_hash: &str, reason: ResendReason) -> String {
+    match reason {
+        ResendReason::NotIncluded => format!(
+            "{who}: tx {tx_hash} not included after {REG_DROPPED_POLLS} polls — dropped at the \
+             door; re-sending"
+        ),
+        ResendReason::IncludedReverted => format!(
+            "{who}: tx {tx_hash} is in a block but registered nothing — it reverted; re-sending \
+             dated by chain time now"
+        ),
+    }
+}
+
+fn preflight_abort_log(who: &str, tx_hash: &str, reason: ResendReason, why: &str) -> String {
+    match reason {
+        ResendReason::NotIncluded => format!(
+            "{who}: tx {tx_hash} was not included and a re-send would fail preflight — not \
+             re-sending: {why}"
+        ),
+        ResendReason::IncludedReverted => {
+            format!("{who}: tx {tx_hash} reverted and a re-send would too — not re-sending: {why}")
+        }
+    }
+}
+
+fn is_nonce_already_pending(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already pending") && lower.contains("nonce")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResubmitOutcome<T> {
+    Submitted(T),
+    StillPendingInMempool,
+    Failed,
+}
+
+fn apply_resubmit_outcome<T>(
+    resubmits: &mut u32,
+    outcome: Result<T, &str>,
+) -> ResubmitOutcome<T> {
+    match outcome {
+        Ok(sent) => {
+            *resubmits += 1;
+            ResubmitOutcome::Submitted(sent)
+        }
+        Err(why) if is_nonce_already_pending(why) => ResubmitOutcome::StillPendingInMempool,
+        Err(_) => ResubmitOutcome::Failed,
+    }
+}
+
 fn register_watch(mut w: RegisterWatch) {
     const WHO: &str = "register_member(watch)";
     let deadline = Instant::now() + REG_IN_FLIGHT_TTL;
     let mut resubmits = 0u32;
+    let mut not_included = 0u32;
     while Instant::now() < deadline {
         std::thread::sleep(REG_WATCH_INTERVAL);
-        let Some(ctx) = resolve_config_context(&w.config_account_id, WHO) else {
+        let Some(ctx) = logged_context(config_context(&w.config_account), WHO) else {
             continue;
         };
         let Some(plan) = derive_register_plan(&ctx, &w.id_commitment, WHO) else {
             continue;
         };
-        let membership_hex = bytes_to_hex(&plan.membership_account_id);
         let landed = || {
-            fetch_shard_quiet(&membership_hex, &ctx.registration_program)
+            fetch_shard_quiet(&plan.membership_account_id, &ctx.registration_program)
                 .and_then(|data| native::decode_membership(&data).ok())
         };
         if let Some(m) = landed() {
@@ -660,10 +895,10 @@ fn register_watch(mut w: RegisterWatch) {
             }
             return;
         }
-        if fee_state::tx_included(&w.tx_hash) != Some(true) {
-            continue;
-        }
-        // Included: re-read once, in case it applied between the two reads.
+        let reason = match watch_poll_step(fee_state::tx_included(&w.tx_hash), &mut not_included) {
+            WatchAction::Continue => continue,
+            WatchAction::Resend(reason) => reason,
+        };
         if landed().is_some() {
             continue;
         }
@@ -675,39 +910,47 @@ fn register_watch(mut w: RegisterWatch) {
             reg_in_flight(|m| m.remove(&w.reg_key));
             return;
         }
-        // A revert that fresh claims cannot fix (an argument the guest refuses,
-        // a full registry, a payer that cannot pay) would revert, and be
-        // charged, on every re-send.
-        if let Err(why) = preflight_register(&ctx, &plan, &w.id_commitment, w.rate_limit, &w.payer_hex) {
-            eprintln!("{WHO}: tx {} reverted and a re-send would too — not re-sending: {why}", w.tx_hash);
-            let reply = serde_json::json!({ "error": why }).to_string();
-            reg_in_flight(|m| m.insert(w.reg_key.clone(), (reply, Instant::now())));
+        if let Err(why) =
+            preflight_register(&ctx, &plan, &w.id_commitment, w.rate_limit, &w.payer_hex)
+        {
+            eprintln!("{}", preflight_abort_log(WHO, &w.tx_hash, reason, &why));
+            reg_in_flight(|m| m.insert(w.reg_key, (RegisterReply::refused(why), Instant::now())));
             return;
         }
-        eprintln!(
-            "{WHO}: tx {} is in a block but registered nothing — it reverted; re-sending with \
-             fresh claims",
-            w.tx_hash
+        eprintln!("{}", resend_reason_log(WHO, &w.tx_hash, reason));
+        let send_attempt = submit_register(
+            &ctx,
+            &plan,
+            &w.id_commitment,
+            w.rate_limit,
+            &w.payer_hex,
+            WHO,
         );
-        resubmits += 1;
-        let Some(send_result) =
-            submit_register(&ctx, &plan, &w.id_commitment, w.rate_limit, &w.payer_hex, WHO)
-        else {
-            continue;
+        let send_result = match apply_resubmit_outcome(
+            &mut resubmits,
+            send_attempt.as_ref().map_err(String::as_str),
+        ) {
+            ResubmitOutcome::Submitted(_) => send_attempt.expect("Ok branch"),
+            ResubmitOutcome::StillPendingInMempool => {
+                eprintln!(
+                    "{WHO}: tx {} is still pending in the sequencer mempool (nonce already \
+                     pending) — continuing to watch without counting a re-send",
+                    w.tx_hash
+                );
+                continue;
+            }
+            ResubmitOutcome::Failed => continue,
         };
-        w.tx_hash = tx_hash_of(&send_result);
-        let reply = serde_json::json!({
-            "leaf_index": plan.next_leaf_index as i64,
-            "tx_result": send_result,
-            "pending": true,
-        })
-        .to_string();
-        reg_in_flight(|m| m.insert(w.reg_key.clone(), (reply, Instant::now())));
+        let reply = RegisterReply::pending(plan.next_leaf_index, w.rate_limit, Some(&send_result));
+        w.tx_hash = send_result.into_tx_hash();
+        reg_in_flight(|m| m.insert(w.reg_key, (reply, Instant::now())));
     }
-    eprintln!("{WHO}: no membership within {}s", REG_IN_FLIGHT_TTL.as_secs());
+    reg_in_flight(|m| m.remove(&w.reg_key));
+    eprintln!(
+        "{WHO}: no membership within {}s",
+        REG_IN_FLIGHT_TTL.as_secs()
+    );
 }
-
-// ------------------------------------------------------------- method bodies
 
 fn get_valid_roots_impl(rln_account_id_hex: &str) -> String {
     let Some(ctx) = resolve_config_context(rln_account_id_hex, "get_valid_roots") else {
@@ -726,10 +969,6 @@ fn get_valid_roots_impl(rln_account_id_hex: &str) -> String {
         }
     };
 
-    // The depth rides along because the consumer cannot use these roots
-    // without it: a registry shallower than the prover's circuit has every
-    // root lifted to the circuit's depth before it is compared with a root a
-    // proof carries. It costs nothing — the header is already fetched.
     let depth = match native::tree_depth(&main_data) {
         Ok(d) => d,
         Err(e) => {
@@ -738,8 +977,7 @@ fn get_valid_roots_impl(rln_account_id_hex: &str) -> String {
         }
     };
 
-    serde_json::json!({ "depth": depth, "valid_roots": roots_to_json_array(&roots) })
-        .to_string()
+    serde_json::json!({ "depth": depth, "valid_roots": roots_to_json_array(&roots) }).to_string()
 }
 
 fn get_merkle_proofs_impl(config_account_id: &str, leaf_indices_json: &str) -> String {
@@ -757,7 +995,6 @@ fn get_merkle_proofs_impl(config_account_id: &str, leaf_indices_json: &str) -> S
             eprintln!("get_merkle_proofs: leaf index is not a number");
             return String::new();
         }
-        // Non-integer numbers truncate toward zero.
         let idx = val
             .as_u64()
             .or_else(|| val.as_i64().map(|v| v as u64))
@@ -770,8 +1007,6 @@ fn get_merkle_proofs_impl(config_account_id: &str, leaf_indices_json: &str) -> S
         return String::new();
     };
 
-    // The whole tree is one shard of one account, so a single read is a
-    // consistent snapshot: the roots and every proof come from the same state.
     let Some(main_data) = fetch_tree_shard(&ctx, "get_merkle_proofs") else {
         return String::new();
     };
@@ -790,56 +1025,37 @@ fn get_merkle_proofs_impl(config_account_id: &str, leaf_indices_json: &str) -> S
         }
     };
 
-    // Inject valid_roots into each proof object so a single RPC returns both.
     proofs_with_roots_json(&proofs, &roots_to_json_array(&roots))
 }
-
-// -------------------------------------------------------------------- module
 
 #[derive(Default)]
 pub(crate) struct LogosLezRlnModuleImpl;
 
 impl LogosLezRlnModuleImpl {
-    /// Live NATIVE balance, of `account_id` or of this module's own payer when
-    /// empty. A caller asks this to decide whether a registration can be paid
-    /// for, which is why "" on error must never be read as zero — an
-    /// unreachable sequencer is not an empty account.
     pub(crate) fn get_native_balance(&self, account_id: String) -> String {
         let Some((account, balance)) = wallet::native_balance(&account_id) else {
             return String::new();
         };
         serde_json::json!({
             "account": account,
-            // Decimal string: a u128 balance exceeds JSON number precision,
-            // and a consumer comparing against a price must not lose digits.
             "balance": balance.to_string(),
         })
         .to_string()
     }
 
-    /// Whether the wallet this module owns is usable. Never fails — a
-    /// consumer polls it to tell "still coming up" from "broken", because
-    /// every chain-facing method answers "" in both cases.
     pub(crate) fn wallet_status(&self) -> String {
         wallet::status_json()
     }
 
-    /// Bind the wallet to the network a consumer's registry id names, or say
-    /// whether it already is. Never touches the chain.
     pub(crate) fn use_network(&self, reference: String) -> String {
         wallet::use_network(&reference)
     }
 
-    /// The head fee market of the wallet's sequencer, so a caller can size
-    /// what a registration's fee will hold back. Needs the network, not the
-    /// wallet: it answers during bring-up.
     pub(crate) fn get_fee_state(&self) -> String {
         fee_state::get_fee_state()
     }
 
     pub(crate) fn on_context_ready(&self, persistence_path: &str) {
-        // Bring-up runs on its own thread: opening a wallet calibrates
-        // sequencers and then syncs the chain — work the loop must not be holding.
         wallet::spawn_bring_up(persistence_path);
     }
 
@@ -858,6 +1074,15 @@ impl LogosLezRlnModuleImpl {
         id_commitment_hex: String,
         rate_limit: i64,
     ) -> String {
+        if let Err(why) = check_payer_arg(&payer_account_id, wallet::payer_hex()) {
+            eprintln!("register_member: {why}");
+            return RegisterReply::refused(why).to_json();
+        }
+        let Ok(rate_limit) = u64::try_from(rate_limit) else {
+            eprintln!("register_member: negative rate_limit {rate_limit}");
+            return RegisterReply::refused(format!("invalid_rate_limit: {rate_limit} is negative"))
+                .to_json();
+        };
         let Some(id_commitment) = hex_to_bytes32(&id_commitment_hex) else {
             eprintln!("register_member: invalid id_commitment hex");
             return String::new();
@@ -867,103 +1092,111 @@ impl LogosLezRlnModuleImpl {
             return String::new();
         };
 
-        // One account signs the Register tx, pays the registry price from its
-        // NATIVE balance and pays the fee. Empty means "this module's own
-        // payer", which is what a registry-agnostic consumer passes; a caller
-        // paying on someone else's behalf names an account whose key this
-        // wallet holds, because the signature is what authorizes the debit.
-        let payer_hex = if payer_account_id.trim().is_empty() {
-            wallet::payer_hex()
-        } else {
-            resolve_account_id(&payer_account_id)
-        };
+        let payer_hex = wallet::payer_hex().to_owned();
         if payer_hex.is_empty() {
             eprintln!("register_member: no payer — the wallet has not resolved one yet");
             return String::new();
+        }
+        if let Err(why) = check_payer_arg(&payer_account_id, &payer_hex) {
+            eprintln!("register_member: {why}");
+            return RegisterReply::refused(why).to_json();
         }
 
         let Some(plan) = derive_register_plan(&ctx, &id_commitment, "register_member") else {
             return String::new();
         };
 
-        let membership_pda_hex = bytes_to_hex(&plan.membership_account_id);
-
-        // Idempotency pre-check: if the membership PDA is already populated
-        // for this (tree_id, id_commitment), recover its leaf_index instead
-        // of resubmitting — the on-chain Register handler enforces uniqueness
-        // via Claim::Pda, so a resubmit always fails.
-        // decode_membership carries its own length guard (DataTooShort), so
-        // a short or absent account simply fails to decode.
-        if let Some(membership) = fetch_shard_quiet(&membership_pda_hex, &ctx.registration_program)
-            .and_then(|existing| native::decode_membership(&existing).ok())
+        if let Some(membership) =
+            fetch_shard_quiet(&plan.membership_account_id, &ctx.registration_program)
+                .and_then(|existing| native::decode_membership(&existing).ok())
         {
             let Some(leaf) = membership_leaf_index(&ctx, &membership, "register_member") else {
                 return String::new();
             };
-            eprintln!("register_member: membership already exists at leaf {leaf} — skipping resubmit");
-            return serde_json::json!({
-                "leaf_index": leaf as i64,
-                "already_registered": true,
-            })
-            .to_string();
+            eprintln!(
+                "register_member: membership already exists at leaf {leaf} — skipping resubmit"
+            );
+            return RegisterReply::AlreadyRegistered {
+                already_registered: Yes,
+                leaf_index: leaf,
+            }
+            .to_json();
         }
 
-        if let Err(why) =
-            preflight_register(&ctx, &plan, &id_commitment, rate_limit as u64, &payer_hex)
-        {
+        if let Err(why) = preflight_register(&ctx, &plan, &id_commitment, rate_limit, &payer_hex) {
             eprintln!("register_member: not submitting: {why}");
-            return serde_json::json!({ "error": why }).to_string();
+            return RegisterReply::refused(why).to_json();
         }
 
-        // In-flight dedup (see REG_IN_FLIGHT): the first caller submits;
-        // concurrent and repeat callers get the first submission's reply.
-        let reg_key = membership_pda_hex.clone();
-        let placeholder = serde_json::json!({
-            "leaf_index": plan.next_leaf_index as i64,
-            "pending": true,
-        })
-        .to_string();
+        let reg_key = plan.membership_account_id;
+        let placeholder = RegisterReply::pending(plan.next_leaf_index, rate_limit, None);
         let prior = reg_in_flight(|m| match m.get(&reg_key) {
-            Some((reply, _)) => Some(reply.clone()),
+            Some((reply, _)) => {
+                let prior_rate = match reply {
+                    RegisterReply::Submitted { rate_limit: r, .. } => Some(*r),
+                    _ => None,
+                };
+                Some((prior_rate, reply.to_json()))
+            }
             None => {
-                m.insert(reg_key.clone(), (placeholder.clone(), Instant::now()));
+                m.insert(reg_key, (placeholder, Instant::now()));
                 None
             }
         });
-        if let Some(reply) = prior {
-            eprintln!(
-                "register_member: registration already submitted this session — returning prior reply"
-            );
-            return reply;
+        if let Some((prior_rate, prior_json)) = prior {
+            match prior_rate {
+                Some(r) if r != rate_limit => eprintln!(
+                    "register_member: registration already submitted this session at rate {r}, \
+                     not the requested {rate_limit} — returning prior reply"
+                ),
+                _ => eprintln!(
+                    "register_member: registration already submitted this session — returning prior reply"
+                ),
+            }
+            return prior_json;
         }
 
-        let Some(send_result) =
-            submit_register(&ctx, &plan, &id_commitment, rate_limit as u64, &payer_hex, "register_member")
-        else {
-            reg_in_flight(|m| m.remove(&reg_key));
-            return String::new();
+        let session_cap_env = std::env::var(MAX_SESSION_REGISTRATIONS_ENV).ok();
+        let reserved_session_slot = match try_reserve_session_reg_slot(
+            &SESSION_REGISTRATIONS,
+            session_cap_env.as_deref(),
+        ) {
+            Ok(reserved) => reserved,
+            Err(why) => {
+                reg_in_flight(|m| m.remove(&reg_key));
+                eprintln!("register_member: not submitting: {why}");
+                return RegisterReply::refused(why).to_json();
+            }
         };
 
-        // Return once the sequencer accepts the submission; don't block on
-        // confirmation — next_leaf_index is only a pre-submit estimate.
-        // Callers poll get_membership() for the authoritative leaf_index
-        // from the membership PDA.
-        let reply = serde_json::json!({
-            "leaf_index": plan.next_leaf_index as i64,
-            "tx_result": send_result,
-            "pending": true,
-        })
-        .to_string();
-        reg_in_flight(|m| m.insert(reg_key.clone(), (reply.clone(), Instant::now())));
+        let send_result = match submit_register(
+            &ctx,
+            &plan,
+            &id_commitment,
+            rate_limit,
+            &payer_hex,
+            "register_member",
+        ) {
+            Ok(r) => r,
+            Err(why) => {
+                release_session_reg_slot(&SESSION_REGISTRATIONS, reserved_session_slot);
+                reg_in_flight(|m| m.remove(&reg_key));
+                return RegisterReply::refused(format!("send_failed: {why}")).to_json();
+            }
+        };
+
+        let reply = RegisterReply::pending(plan.next_leaf_index, rate_limit, Some(&send_result));
+        let reply_json = reply.to_json();
+        reg_in_flight(|m| m.insert(reg_key, (reply, Instant::now())));
         spawn_register_watch(RegisterWatch {
-            config_account_id,
+            config_account: ctx.config_account,
             payer_hex,
             id_commitment,
-            rate_limit: rate_limit as u64,
+            rate_limit,
             reg_key,
-            tx_hash: tx_hash_of(&send_result),
+            tx_hash: send_result.into_tx_hash(),
         });
-        reply
+        reply_json
     }
 
     pub(crate) fn get_membership(&self, config_account_id: String, id_commitment_hex: String) -> String {
@@ -972,8 +1205,6 @@ impl LogosLezRlnModuleImpl {
             return String::new();
         };
 
-        // Same derivation path as register_member so the membership PDA
-        // address is computed identically.
         let Some(ctx) = resolve_config_context(&config_account_id, "get_membership") else {
             return String::new();
         };
@@ -981,24 +1212,20 @@ impl LogosLezRlnModuleImpl {
             return String::new();
         };
 
-        // Absent covers both never-registered and erased/slashed (those empty
-        // the PDA data entirely) — indistinguishable on this registry class.
-        // Error is a transport/RPC failure and MUST NOT collapse into
-        // "registered": false: the membership poller treats an authoritative
-        // "not registered" as proof a live membership was erased and acts
-        // destructively. "" maps to provider_failure, which the poller leaves
-        // the record untouched for — the intended safe path.
-        let membership_pda_hex = bytes_to_hex(&plan.membership_account_id);
-        let data = match fetch_shard_tri_state(&membership_pda_hex, &ctx.registration_program) {
-            FetchOutcome::Present(data) => data,
-            FetchOutcome::Absent => {
-                return serde_json::json!({ "registered": false }).to_string();
-            }
-            FetchOutcome::Error => {
-                eprintln!("get_membership: membership PDA fetch failed for {membership_pda_hex}");
-                return String::new();
-            }
-        };
+        let data =
+            match fetch_shard_tri_state(&plan.membership_account_id, &ctx.registration_program) {
+                FetchOutcome::Present(data) => data,
+                FetchOutcome::Absent => {
+                    return serde_json::json!({ "registered": false }).to_string();
+                }
+                FetchOutcome::Error => {
+                    eprintln!(
+                        "get_membership: membership PDA fetch failed for {}",
+                        bytes_to_hex(&plan.membership_account_id)
+                    );
+                    return String::new();
+                }
+            };
         let membership = match native::decode_membership(&data) {
             Ok(m) => m,
             Err(e) => {
@@ -1007,14 +1234,9 @@ impl LogosLezRlnModuleImpl {
             }
         };
 
-        // Lifecycle state MUST come from chain time; the sequencer refreshes
-        // CLOCK_50 every 50 blocks and the guest judges extend/erase against
-        // it, so a local clock would disagree with the registry's view.
-        let Some(now_ms) = chain_now_ms("get_membership") else {
+        let Some(now_ms) = chain_time_ms("get_membership") else {
             return String::new();
         };
-        // A membership that exists has a leaf; failing to find it is a read
-        // problem, reported as one ("") rather than as a membership without one.
         let Some(leaf_index) = membership_leaf_index(&ctx, &membership, "get_membership") else {
             return String::new();
         };
@@ -1036,7 +1258,7 @@ impl LogosLezRlnModuleImpl {
     }
 
     pub(crate) fn check_registry(&self, config_account_id: String) -> String {
-        let mut out = match config_context(&config_account_id) {
+        let mut out = match config_account(&config_account_id).and_then(|c| config_context(&c)) {
             Ok(ctx) => serde_json::json!({
                 "status": "ok",
                 "registration_program": bytes_to_hex(&ctx.registration_program),
@@ -1064,12 +1286,10 @@ impl LogosLezRlnModuleImpl {
                 native::config_field_u64(cfg, native::CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT),
             "grace_period_duration":
                 native::config_field_u32(cfg, native::CONFIG_OFFSET_GRACE_DURATION),
-            "max_rate_limit": native::MAX_RATE_LIMIT,
+            "max_rate_limit": native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_RATE_LIMIT),
             "max_total_rate_limit":
                 native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT),
-            "min_rate_limit": native::MIN_RATE_LIMIT,
-            // u128 exceeds JSON number precision → decimal string, like
-            // get_token_balance's balance.
+            "min_rate_limit": native::config_field_u64(cfg, native::CONFIG_OFFSET_MIN_RATE_LIMIT),
             "price_per_unit":
                 native::config_field_u128(cfg, native::CONFIG_OFFSET_PRICE_PER_UNIT).to_string(),
             "total_registrations":
@@ -1082,6 +1302,20 @@ impl LogosLezRlnModuleImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hex::{canonical_account_hex, hex_to_bytes};
+
+    #[test]
+    fn an_account_id_has_one_canonical_form() {
+        let lower = "ab".repeat(32);
+        let canonical = canonical_account_hex(&lower);
+        assert_eq!(canonical.as_deref(), Some(lower.as_str()));
+        assert_eq!(
+            canonical_account_hex(&format!("0x{}", "AB".repeat(32))),
+            canonical
+        );
+        assert_eq!(canonical_account_hex(&format!(" 0X{lower} ")), canonical);
+        assert_eq!(canonical_account_hex(&"zz".repeat(32)), None);
+    }
 
     #[test]
     fn hex_roundtrip_mirrors_cpp_hex_to_bytes() {
@@ -1095,12 +1329,48 @@ mod tests {
         assert_eq!(hex_to_bytes(" 00ff ", None).unwrap(), vec![0x00, 0xff]);
     }
 
-    // TTL eviction: a stale entry (Failed registration awaiting retry) must
-    // fall out of the dedup map, while a fresh entry keeps deduping.
+    #[test]
+    fn register_replies_serialise_to_the_wire_text() {
+        let placeholder = RegisterReply::pending(5, 100, None);
+        assert_eq!(
+            placeholder.to_json(),
+            r#"{"leaf_index":5,"pending":true,"rate_limit":100}"#
+        );
+        let submitted = RegisterReply::Submitted {
+            leaf_index: 5,
+            pending: Yes,
+            rate_limit: 100,
+            tx_result: Some(r#"{"error":"","success":true,"tx_hash":"ab12"}"#.into()),
+        };
+        assert_eq!(
+            submitted.to_json(),
+            r#"{"leaf_index":5,"pending":true,"rate_limit":100,"tx_result":"{\"error\":\"\",\"success\":true,\"tx_hash\":\"ab12\"}"}"#
+        );
+        let already = RegisterReply::AlreadyRegistered {
+            already_registered: Yes,
+            leaf_index: 7,
+        };
+        assert_eq!(
+            already.to_json(),
+            r#"{"already_registered":true,"leaf_index":7}"#
+        );
+        assert_eq!(
+            RegisterReply::refused("send_failed: key not found").to_json(),
+            r#"{"error":"send_failed: key not found"}"#
+        );
+    }
+
+    #[test]
+    fn a_negative_rate_is_refused_as_invalid_rate_limit() {
+        let reply =
+            LogosLezRlnModuleImpl.register_member(String::new(), String::new(), "00".repeat(32), -1);
+        assert_eq!(reply, r#"{"error":"invalid_rate_limit: -1 is negative"}"#);
+    }
+
     #[test]
     fn reg_in_flight_entries_expire_after_ttl() {
-        let stale_key = "aa".repeat(32);
-        let fresh_key = "bb".repeat(32);
+        let stale_key = [0xaa_u8; 32];
+        let fresh_key = [0xbb_u8; 32];
         let Some(back_dated) =
             Instant::now().checked_sub(REG_IN_FLIGHT_TTL + Duration::from_secs(1))
         else {
@@ -1108,21 +1378,33 @@ mod tests {
             return;
         };
         reg_in_flight(|m| {
-            m.insert(stale_key.clone(), ("stale".to_string(), back_dated));
-            m.insert(fresh_key.clone(), ("fresh".to_string(), Instant::now()));
+            m.insert(stale_key, (RegisterReply::refused("stale"), back_dated));
+            m.insert(fresh_key, (RegisterReply::refused("fresh"), Instant::now()));
         });
         reg_in_flight(|m| {
             assert!(!m.contains_key(&stale_key), "stale entry must be evicted");
-            assert_eq!(m.get(&fresh_key).map(|(r, _)| r.as_str()), Some("fresh"));
+            assert_eq!(
+                m.get(&fresh_key).map(|(r, _)| r),
+                Some(&RegisterReply::refused("fresh"))
+            );
             m.remove(&fresh_key);
         });
     }
 
-    // Pins proofs_with_roots_json to the byte output of the string
-    // round-trip (serialize → re-parse as Value → insert valid_roots →
-    // re-serialize) that defines the frozen wire format.
     #[test]
-    fn augmented_proofs_match_legacy_string_roundtrip() {
+    fn can_afford_requires_the_balance_to_cover_price_plus_fee_reserve() {
+        let (price, reserve) = (1_000_u128, 50_u128);
+        assert!(can_afford(1_050, price, reserve));
+        assert!(!can_afford(1_049, price, reserve));
+        assert!(!can_afford(1_000, price, reserve));
+        assert!(can_afford(10_000, price, reserve));
+        assert!(!can_afford(100, price, reserve));
+        assert!(!can_afford(u128::MAX - 1, u128::MAX, 1));
+        assert!(can_afford(u128::MAX, u128::MAX, 1));
+    }
+
+    #[test]
+    fn augmented_proofs_match_json_roundtrip() {
         let proofs = vec![native::ProofJson {
             leaf: "aa".repeat(32),
             root: "bb".repeat(32),
@@ -1150,7 +1432,6 @@ mod tests {
 
         let current_str = proofs_with_roots_json(&proofs, &roots_array);
         assert_eq!(current_str, legacy_str);
-        // Alphabetical keys, valid_roots last.
         assert!(current_str.starts_with("[{\"depth\":2,\"leaf\":\"aa"));
         assert!(current_str.contains("\"root\":\"bb"));
         let expected_tail = format!("\"valid_roots\":[\"{}\"]}}]", "ee".repeat(32));
@@ -1158,23 +1439,428 @@ mod tests {
     }
 
     #[test]
+    fn several_augmented_proofs_serialize_to_the_wire_text() {
+        let proof =
+            |leaf: &str, root: &str, leaf_index, depth, elements: &[&str], indices: &[u8]| {
+                native::ProofJson {
+                    leaf: leaf.into(),
+                    root: root.into(),
+                    leaf_index,
+                    depth,
+                    path_elements: elements.iter().map(|e| (*e).to_owned()).collect(),
+                    path_indices: indices.to_vec(),
+                }
+            };
+        let proofs = vec![
+            proof("a1", "r1", 0, 1, &["p1", "p2"], &[1, 0]),
+            proof("a\"2\\", "r2", u64::MAX, u32::MAX, &[], &[]),
+            proof("é\u{1}", "", 7, 3, &["x"], &[255]),
+        ];
+        let roots_array = serde_json::json!(["e1", "e2"]);
+        let current = proofs_with_roots_json(&proofs, &roots_array);
+        assert_eq!(
+            current,
+            r#"[{"depth":1,"leaf":"a1","leaf_index":0,"path_elements":["p1","p2"],"path_indices":[1,0],"root":"r1","valid_roots":["e1","e2"]},{"depth":4294967295,"leaf":"a\"2\\","leaf_index":18446744073709551615,"path_elements":[],"path_indices":[],"root":"r2","valid_roots":["e1","e2"]},{"depth":3,"leaf":"é\u0001","leaf_index":7,"path_elements":["x"],"path_indices":[255],"root":"","valid_roots":["e1","e2"]}]"#
+        );
+        let roundtrip: Vec<serde_json::Value> = proofs
+            .iter()
+            .map(|p| {
+                let mut obj = match serde_json::to_value(p).unwrap() {
+                    serde_json::Value::Object(obj) => obj,
+                    other => panic!("a proof serializes to an object, got {other}"),
+                };
+                obj.insert("valid_roots".to_owned(), roots_array.clone());
+                serde_json::Value::Object(obj)
+            })
+            .collect();
+        assert_eq!(current, serde_json::Value::Array(roundtrip).to_string());
+        assert_eq!(proofs_with_roots_json(&[], &roots_array), "[]");
+    }
+
+    #[test]
     fn a_listed_config_on_another_network_is_refused() {
-        let devnet_config = "9d6c0f59718f05ecb3f6ae58259821bfff6594e20866d6cd2a214c53e4ec0511";
-        assert!(network_conflict(Some("devnet"), devnet_config).is_none());
-        let reason = network_conflict(Some("testnet"), devnet_config).expect("conflict");
-        assert!(reason.contains("on network devnet") && reason.contains("bound to testnet"));
-        // Operator-configured (no recorded binding): never checked.
-        assert!(network_conflict(None, devnet_config).is_none());
-        // Not in the table: it may well live on the bound chain.
-        assert!(network_conflict(Some("testnet"), &"ab".repeat(32)).is_none());
+        let devnet_config = "7ea2a06b82c6df6f699e34fbdef72feaacd8ff1881f3d118909a73ceaf673e95";
+        let unlisted_config = "ab".repeat(32);
+
+        let table_devnet = wallet::HomeBinding::Recorded {
+            network: "devnet".to_owned(),
+            source: wallet::Source::Table,
+        };
+        let table_testnet = wallet::HomeBinding::Recorded {
+            network: "testnet".to_owned(),
+            source: wallet::Source::Table,
+        };
+        assert!(validate_config_for_binding(&table_devnet, devnet_config)
+            .unwrap()
+            .is_some());
+        let cross = validate_config_for_binding(&table_testnet, devnet_config)
+            .err()
+            .expect("cross-network conflict");
+        assert_eq!(cross.status, "network_conflict");
+        assert!(cross.detail.contains("on network devnet") && cross.detail.contains("bound to testnet"));
+        let unlisted = validate_config_for_binding(&table_devnet, &unlisted_config)
+            .err()
+            .expect("table-bound home must refuse unlisted config");
+        assert_eq!(unlisted.status, "network_conflict");
+        assert!(unlisted.detail.contains("not listed for table network devnet"));
+
+        let env_devnet = wallet::HomeBinding::Recorded {
+            network: "devnet".to_owned(),
+            source: wallet::Source::Env,
+        };
+        let env_testnet = wallet::HomeBinding::Recorded {
+            network: "testnet".to_owned(),
+            source: wallet::Source::Env,
+        };
+        assert!(validate_config_for_binding(&env_devnet, devnet_config)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            validate_config_for_binding(&env_testnet, devnet_config)
+                .err()
+                .expect("env cross-network conflict")
+                .status,
+            "network_conflict"
+        );
+        assert!(validate_config_for_binding(&env_testnet, &unlisted_config)
+            .unwrap()
+            .is_none());
+
+        for binding in [
+            wallet::HomeBinding::Operator,
+            wallet::HomeBinding::Unresolved,
+            wallet::HomeBinding::Awaiting,
+            wallet::HomeBinding::Failed,
+        ] {
+            assert!(validate_config_for_binding(&binding, devnet_config)
+                .unwrap()
+                .is_some());
+            assert!(validate_config_for_binding(&binding, &unlisted_config)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    fn make_test_config_bytes(merkle_program: [u8; 32], tree_id: [u8; 32]) -> Vec<u8> {
+        let cfg = rln_layouts::ConfigState {
+            merkle_program_id: merkle_program,
+            tree_id,
+            price_per_unit: 1_000,
+            treasury_account_id: [0x33; 32],
+            total_registrations: 0,
+            max_total_rate_limit: 100_000,
+            current_total_rate_limit: 0,
+            active_duration_for_new_memberships_sec: 100,
+            grace_period_duration_for_new_memberships_sec: 10,
+            min_rate_limit: 10,
+            max_rate_limit: 1_000,
+        };
+        borsh::to_vec(&cfg).unwrap()
+    }
+
+    #[test]
+    fn listed_config_program_merkle_and_tree_ids_are_verified() {
+        let reg = &networks::network("devnet").unwrap().registries[0];
+        let expected_reg = hex::account_id_bytes(&reg.registration_program_id).unwrap();
+        let expected_merkle = hex::account_id_bytes(&reg.merkle_program_id).unwrap();
+        let expected_tree = hex::account_id_bytes(&reg.tree_id).unwrap();
+        let good_data = make_test_config_bytes(expected_merkle, expected_tree);
+        let good_config = native::config_account_id(&good_data, &expected_reg).unwrap();
+        assert_eq!(
+            Some(good_config),
+            hex::account_id_bytes(&reg.config_account),
+            "listed devnet config matches derived config PDA"
+        );
+        assert!(verify_config_context(
+            &good_config,
+            &expected_reg,
+            &expected_merkle,
+            &good_data,
+            Some(reg),
+            None,
+        )
+        .is_ok());
+
+        let wrong_reg = [0xAA; 32];
+        let forged_reg_config = native::config_account_id(&good_data, &wrong_reg).unwrap();
+        let err = verify_config_context(
+            &forged_reg_config,
+            &wrong_reg,
+            &expected_merkle,
+            &good_data,
+            Some(reg),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert!(err.detail.contains("registration program"));
+
+        let wrong_merkle = [0xBB; 32];
+        let wrong_merkle_data = make_test_config_bytes(wrong_merkle, expected_tree);
+        let err = verify_config_context(
+            &good_config,
+            &expected_reg,
+            &wrong_merkle,
+            &wrong_merkle_data,
+            Some(reg),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert!(err.detail.contains("merkle program"));
+
+        let wrong_tree = [0xCC; 32];
+        let wrong_tree_data = make_test_config_bytes(expected_merkle, wrong_tree);
+        let forged_tree_config = native::config_account_id(&wrong_tree_data, &expected_reg).unwrap();
+        let err = verify_config_context(
+            &forged_tree_config,
+            &expected_reg,
+            &expected_merkle,
+            &wrong_tree_data,
+            Some(reg),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert!(err.detail.contains("tree_id"));
+    }
+
+    #[test]
+    fn config_account_pda_mismatch_is_refused() {
+        let reg_prog = [0x11; 32];
+        let merkle_prog = [0x22; 32];
+        let tree_id = [0x33; 32];
+        let data = make_test_config_bytes(merkle_prog, tree_id);
+        let derived = native::config_account_id(&data, &reg_prog).unwrap();
+        assert!(verify_config_context(
+            &derived,
+            &reg_prog,
+            &merkle_prog,
+            &data,
+            None,
+            None,
+        )
+        .is_ok());
+
+        let wrong_config = [0x99; 32];
+        let err = verify_config_context(
+            &wrong_config,
+            &reg_prog,
+            &merkle_prog,
+            &data,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert_eq!(err.detail, "config account does not match derived config PDA");
+    }
+
+    #[test]
+    fn program_allowlist_validates_entries_and_fails_closed() {
+        let reg_prog = [0x11; 32];
+        let merkle_prog = [0x22; 32];
+        let other_prog = [0x44; 32];
+        let reg_hex = bytes_to_hex(&reg_prog);
+        let merkle_hex = bytes_to_hex(&merkle_prog);
+        let other_hex = bytes_to_hex(&other_prog);
+        let reg_b58 = crate::base58::encode32(&reg_prog);
+        let data = make_test_config_bytes(merkle_prog, [0x33; 32]);
+        let config = native::config_account_id(&data, &reg_prog).unwrap();
+
+        assert!(verify_config_context(&config, &reg_prog, &merkle_prog, &data, None, None).is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "not-a-program",
+            &format!("{reg_hex},not-a-program"),
+            &format!("{reg_hex},"),
+            &format!("{reg_hex}:"),
+            &format!(":{merkle_hex}"),
+            &format!("{reg_hex}:{merkle_hex}:extra"),
+        ] {
+            let err = validate_program_allowlist(Some(bad), &reg_prog, &merkle_prog).unwrap_err();
+            assert_eq!(err.status, "network_conflict", "input: {bad:?}");
+        }
+
+        assert!(validate_program_allowlist(Some(&reg_hex), &reg_prog, &merkle_prog).is_ok());
+        assert!(
+            validate_program_allowlist(Some(&format!("0x{}", reg_hex.to_ascii_uppercase())), &reg_prog, &other_prog)
+                .is_ok()
+        );
+        assert!(validate_program_allowlist(Some(&reg_b58), &reg_prog, &merkle_prog).is_ok());
+        assert!(validate_program_allowlist(
+            Some(&format!("{other_hex},{reg_hex}:{merkle_hex}")),
+            &reg_prog,
+            &merkle_prog,
+        )
+        .is_ok());
+
+        let mismatch_reg = validate_program_allowlist(Some(&other_hex), &reg_prog, &merkle_prog)
+            .unwrap_err();
+        assert_eq!(mismatch_reg.status, "network_conflict");
+
+        let mismatch_merkle = validate_program_allowlist(
+            Some(&format!("{reg_hex}:{other_hex}")),
+            &reg_prog,
+            &merkle_prog,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_merkle.status, "network_conflict");
+        assert_eq!(
+            verify_config_context(
+                &config,
+                &reg_prog,
+                &merkle_prog,
+                &data,
+                None,
+                Some(&other_hex),
+            )
+            .unwrap_err()
+            .status,
+            "network_conflict"
+        );
+    }
+
+    #[test]
+    fn register_member_refuses_foreign_or_invalid_payer_account_id() {
+        let own_hex = "cc".repeat(32);
+        let own_bytes = [0xcc; 32];
+        let own_b58 = crate::base58::encode32(&own_bytes);
+
+        assert!(check_payer_arg("", &own_hex).is_ok());
+        assert!(check_payer_arg("   ", &own_hex).is_ok());
+        assert!(check_payer_arg(&own_hex, &own_hex).is_ok());
+        assert!(check_payer_arg(&format!("0x{}", own_hex.to_ascii_uppercase()), &own_hex).is_ok());
+        assert!(check_payer_arg(&own_b58, &own_hex).is_ok());
+        assert!(check_payer_arg(&"ab".repeat(32), &own_hex).is_err());
+        assert!(check_payer_arg("not-an-account", &own_hex).is_err());
+        assert!(check_payer_arg(&own_hex, "").is_err());
+
+        for foreign in ["ab".repeat(32), "not-an-account".to_owned()] {
+            let reply = LogosLezRlnModuleImpl.register_member(
+                String::new(),
+                foreign.clone(),
+                "01".repeat(32),
+                100,
+            );
+            assert_eq!(
+                reply,
+                r#"{"error":"unauthorized_payer: register_member only pays from the module's own payer"}"#,
+                "payer {foreign}"
+            );
+        }
     }
 
     #[test]
     fn merkle_proofs_input_validation_shortcircuits() {
-        // These paths return before any wallet call.
         assert_eq!(get_merkle_proofs_impl("cfg", "notjson"), "");
         assert_eq!(get_merkle_proofs_impl("cfg", "{}"), "");
         assert_eq!(get_merkle_proofs_impl("cfg", "[]"), "[]");
         assert_eq!(get_merkle_proofs_impl("cfg", "[\"x\"]"), "");
+    }
+
+    #[test]
+    fn register_watch_separates_not_included_from_included_reverted() {
+        let mut not_included = 0u32;
+        assert_eq!(watch_poll_step(None, &mut not_included), WatchAction::Continue);
+        assert_eq!(not_included, 0);
+
+        for expected in 1..REG_DROPPED_POLLS {
+            assert_eq!(
+                watch_poll_step(Some(false), &mut not_included),
+                WatchAction::Continue
+            );
+            assert_eq!(not_included, expected);
+        }
+        assert_eq!(
+            watch_poll_step(Some(false), &mut not_included),
+            WatchAction::Resend(ResendReason::NotIncluded)
+        );
+        assert_eq!(not_included, 0);
+
+        // Included-but-absent resets any accumulated not_included counter and selects IncludedReverted.
+        assert_eq!(
+            watch_poll_step(Some(false), &mut not_included),
+            WatchAction::Continue
+        );
+        assert_eq!(not_included, 1);
+        assert_eq!(
+            watch_poll_step(Some(true), &mut not_included),
+            WatchAction::Resend(ResendReason::IncludedReverted)
+        );
+        assert_eq!(not_included, 0);
+
+        let not_inc_msg = resend_reason_log("watch", "0xabc", ResendReason::NotIncluded);
+        assert!(not_inc_msg.contains("not included"));
+        assert!(!not_inc_msg.contains("is in a block"));
+        assert!(!not_inc_msg.contains("reverted"));
+
+        let rev_msg = resend_reason_log("watch", "0xabc", ResendReason::IncludedReverted);
+        assert!(rev_msg.contains("is in a block"));
+        assert!(rev_msg.contains("reverted"));
+
+        let preflight_not_inc =
+            preflight_abort_log("watch", "0xabc", ResendReason::NotIncluded, "full");
+        assert!(!preflight_not_inc.contains("reverted"));
+    }
+
+    #[test]
+    fn register_watch_only_counts_resubmits_on_success_and_detects_pending_nonce() {
+        let mut resubmits = 0u32;
+
+        // Sequencer reporting nonce already pending proves original tx is still in mempool.
+        let pending = apply_resubmit_outcome::<&str>(
+            &mut resubmits,
+            Err("Account 0x1234 nonce 7 is already pending in mempool"),
+        );
+        assert_eq!(pending, ResubmitOutcome::StillPendingInMempool);
+        assert_eq!(resubmits, 0);
+
+        // Generic send failure does not burn a resubmit either.
+        let failed = apply_resubmit_outcome::<&str>(
+            &mut resubmits,
+            Err("sequencer: the transaction was not accepted"),
+        );
+        assert_eq!(failed, ResubmitOutcome::Failed);
+        assert_eq!(resubmits, 0);
+
+        // Only a successful submit increments resubmits.
+        let sent = apply_resubmit_outcome(&mut resubmits, Ok("tx_new"));
+        assert_eq!(sent, ResubmitOutcome::Submitted("tx_new"));
+        assert_eq!(resubmits, 1);
+    }
+
+    #[test]
+    fn optional_session_registration_cap_enforces_limit_rolls_back_and_fails_closed() {
+        let counter = AtomicU64::new(0);
+
+        // Unset / blank env means unlimited (allocators keep running unbounded).
+        assert!(!try_reserve_session_reg_slot(&counter, None).unwrap());
+        assert!(!try_reserve_session_reg_slot(&counter, Some("")).unwrap());
+        assert!(!try_reserve_session_reg_slot(&counter, Some("   ")).unwrap());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        // Malformed env fails closed.
+        for bad in ["-1", "abc", "1.5"] {
+            let err = try_reserve_session_reg_slot(&counter, Some(bad)).unwrap_err();
+            assert!(err.contains("invalid_session_cap"), "{bad}: {err}");
+        }
+
+        // Zero cap refuses immediately.
+        let err = try_reserve_session_reg_slot(&counter, Some("0")).unwrap_err();
+        assert!(err.contains("session_registration_cap_reached"), "{err}");
+
+        // Cap of 2 admits two slots, refuses a third, and rollback frees a slot.
+        assert!(try_reserve_session_reg_slot(&counter, Some("2")).unwrap());
+        assert!(try_reserve_session_reg_slot(&counter, Some("2")).unwrap());
+        let err = try_reserve_session_reg_slot(&counter, Some("2")).unwrap_err();
+        assert!(err.contains("session_registration_cap_reached"), "{err}");
+
+        release_session_reg_slot(&counter, true);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert!(try_reserve_session_reg_slot(&counter, Some("2")).unwrap());
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 }

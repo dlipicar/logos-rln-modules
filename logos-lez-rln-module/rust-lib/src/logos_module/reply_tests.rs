@@ -86,6 +86,23 @@ fn condition_3_a_refusal_of_register_member_is_the_code_of_its_kind() {
     assert_eq!((r.code, r.detail.as_deref()), (Code::Failed, Some("novel: x")));
 }
 
+/// [LR-C3] Under frozen contract `06b28059...`, v6.3.2's `unauthorized_payer` refusal maps to
+/// `Code::Failed` carrying the full text in `detail`, and `sent_of` classifies it as
+/// `Sent::Nothing` (immediately releasing `PayerQueue`).
+#[test]
+fn unauthorized_payer_maps_to_failed_and_releases_payer_queue() {
+    let text = r#"{"error":"unauthorized_payer: register_member only pays from the module's own payer"}"#;
+    let r = refused("register_member", text);
+    assert_eq!(
+        (r.code, r.detail.as_deref()),
+        (
+            Code::Failed,
+            Some("unauthorized_payer: register_member only pays from the module's own payer"),
+        )
+    );
+    assert!(sent_of(&lit(text)) == Sent::Nothing);
+}
+
 #[test]
 fn only_a_lone_error_of_register_member_is_a_refusal() {
     let text = r#"{"error":"registry_full: x"}"#;

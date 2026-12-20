@@ -1,45 +1,63 @@
-/* A "no wallet" wallet_ffi for lez_rln_module's contract suites (plan §8: "lez with the
- * library built against a stub wallet_ffi (the crate's own stub)") [IMPL].
+/* A "no wallet" core_ffi for lez_rln_module's contract suites (plan §8: "lez with the
+ * library built against a stub core_ffi (the crate's own stub)") [IMPL].
  *
  * The crate's own test transport (rust-lib/src/wallet.rs, `wallet_ffi_test_transport`, at
- * logos-rln-modules d9f8b3d5) in C: the twelve names the crate imports, each answering
- * WALLET_NOT_INITIALIZED (3), the constructors handing back null and the frees doing nothing.
- * Built as its own `libwallet_ffi` with the real one's install name, so the module library
- * under test is linked exactly as the real build links it and only the library it finds at
- * load time differs. `stub-names` checks that these names are the crate's `extern "C"` block.
+ * upstream v6.3.2 / 6690cc60) in C: the fourteen names the crate imports (13 `wallet_ffi_*` +
+ * `primitives_ffi_free_cstring`), each answering WALLET_NOT_INITIALIZED (5), `create_new` handing
+ * back null and the frees doing nothing. Built as its own `libcore_ffi` with the real one's
+ * install name/soname, so the module library under test is linked exactly as the real build links
+ * it and only the library it finds at load time differs. `stub-names` checks that these names are
+ * the crate's `extern "C"` block.
  *
- * The struct layouts are the crate's `#[repr(C)]` ones (wallet.rs:119-226); only their
- * pointers cross here, but `CreateWalletOutput` is returned by value. */
+ * The struct layouts are the crate's `#[repr(C)]` ones (wallet.rs `mod ffi`); only their pointers
+ * cross here, except `CreateWalletOutput` which is returned by value. */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define NO_WALLET 3
+#define NO_WALLET 5
 
 typedef void WalletHandle;
 typedef struct { uint8_t data[32]; } Bytes32;
-typedef struct Account Account;
+typedef struct { uint8_t data[16]; } U128;
+typedef struct {
+  Bytes32 program;
+  const uint8_t *data;
+  size_t data_len;
+} ActorState;
+typedef struct {
+  const ActorState *actor_states;
+  size_t actor_states_len;
+  U128 nonce;
+} Account;
+typedef struct {
+  int32_t key_type;
+  Bytes32 key_commitment;
+} SigningKeyState;
 typedef struct AccountMention AccountMention;
 typedef struct TransactionResult TransactionResult;
 typedef struct { WalletHandle *wallet; char *mnemonic; } CreateWalletOutput;
 
-WalletHandle *wallet_ffi_open(const char *config_path, const char *storage_path) {
-  (void)config_path; (void)storage_path;
-  return NULL;
+int32_t wallet_ffi_open(const char *config_path, const char *storage_path,
+                        const void *sequencer, const char *password,
+                        WalletHandle **out_handle) {
+  (void)config_path; (void)storage_path; (void)sequencer; (void)password;
+  if (out_handle) *out_handle = NULL;
+  return NO_WALLET;
 }
 
 CreateWalletOutput wallet_ffi_create_new(const char *config_path, const char *storage_path,
-                                         const char *password) {
-  (void)config_path; (void)storage_path; (void)password;
+                                         const char *password, const void *sequencer) {
+  (void)config_path; (void)storage_path; (void)password; (void)sequencer;
   CreateWalletOutput out = {NULL, NULL};
   return out;
 }
 
 int32_t wallet_ffi_save(WalletHandle *h) { (void)h; return NO_WALLET; }
 
-int32_t wallet_ffi_import_public_account(WalletHandle *h, const char *private_key_hex) {
-  (void)h; (void)private_key_hex;
+int32_t wallet_ffi_import_public_account(WalletHandle *h, const char *secret_hex) {
+  (void)h; (void)secret_hex;
   return NO_WALLET;
 }
 
@@ -62,12 +80,18 @@ int32_t wallet_ffi_get_balance(WalletHandle *h, const Bytes32 *account_id, bool 
   return NO_WALLET;
 }
 
+int32_t wallet_ffi_get_public_account_initial_key(WalletHandle *h, const Bytes32 *account_id,
+                                                  SigningKeyState *out_initial_key) {
+  (void)h; (void)account_id; (void)out_initial_key;
+  return NO_WALLET;
+}
+
 int32_t wallet_ffi_send_generic_public_transaction(
     WalletHandle *h, const AccountMention *account_mentions, size_t account_mentions_size,
-    const uint8_t *instruction_data, size_t instruction_data_size, Bytes32 program_account_id,
+    size_t root_mention, const uint8_t *message, size_t message_size,
     const Bytes32 *payer, TransactionResult *out_result) {
-  (void)h; (void)account_mentions; (void)account_mentions_size; (void)instruction_data;
-  (void)instruction_data_size; (void)program_account_id; (void)payer; (void)out_result;
+  (void)h; (void)account_mentions; (void)account_mentions_size; (void)root_mention;
+  (void)message; (void)message_size; (void)payer; (void)out_result;
   return NO_WALLET;
 }
 
@@ -82,3 +106,5 @@ int32_t wallet_ffi_get_current_block_height(WalletHandle *h, uint64_t *out_block
   (void)h; (void)out_block_height;
   return NO_WALLET;
 }
+
+void primitives_ffi_free_cstring(char *block) { (void)block; }

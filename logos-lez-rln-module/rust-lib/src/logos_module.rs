@@ -759,6 +759,9 @@ fn cancelled_outcome() -> SendOutcome {
 }
 
 fn base58_account(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
     const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut bytes = vec![0u8];
     for b in text.bytes() {

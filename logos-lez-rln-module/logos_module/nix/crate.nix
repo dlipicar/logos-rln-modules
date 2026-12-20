@@ -1,4 +1,4 @@
-# logos-lez-rln-module's crate (lez_rln_module 5.1.0) built directly as a native `cdylib`
+# logos-lez-rln-module's crate (lez_rln_module 6.3.2) built directly as a native `cdylib`
 # exporting `logos_lez_rln_module_MODULE_*` and `logos_lez_rln_module_CALL_*` over `logos-sdk`
 # (stepSDK-plan §7.3 Offer 1).
 {
@@ -47,18 +47,18 @@ let
 in
 {
   pname ? "lcn-lez-rln-crate",
-  wallet,
+  coreFfi,
   doCheck ? true,
 }:
 rustPlatform.buildRustPackage {
   inherit pname src doCheck;
-  version = "5.1.0";
+  version = "6.3.2";
   cargoRoot = crateDir;
   buildAndTestSubdir = crateDir;
   cargoLock = {
     lockFile = root + "/logos-lez-rln-module/rust-lib/Cargo.lock";
     outputHashes = {
-      "rln-layouts-0.1.0" = "sha256-QFcM8zp0rUZtMlQJUObPNXhKn2Jp/deo516ihwxtD/g=";
+      "rln-layouts-0.1.0" = "sha256-LDNwqLdKfrnUS4I0eRiVZ5ncZ/ciIn+vHaAN+oc5npI=";
     };
   };
   cargoBuildFlags = [ "--lib" ];
@@ -71,9 +71,7 @@ rustPlatform.buildRustPackage {
     clang
   ];
   dontUseCmakeConfigure = true;
-  RISC0_SKIP_BUILD_KERNELS = "1";
-  RECURSION_SRC_PATH = "${lezBuild.recursionZkr}";
-  WALLET_FFI_LIB_DIR = "${wallet}/lib";
+  CORE_FFI_LIB_DIR = "${coreFfi}/lib";
   RUSTFLAGS = "-C linker=${cdylibLinker}";
   checkType = "debug";
   preCheck = ''

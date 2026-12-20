@@ -3,30 +3,23 @@
   "version": 1,
   "networks": [
     {
-      "reference": "devnet",
-      "description": "LEZ devnet zone 2 (v0.2.5-rc3); used by logos-rln-e2e --target devnet, no delivery preset",
-      "sequencer": "http://209.38.241.182:3140/",
-      "registries": [
-        {
-          "deployment": "devnet-z2",
-          "config_account": "BbWaV7mqVx3kAk1h8rsjZ3cACzPrT4M2J7RVQSCXrDUU",
-          "tree_id": "166d398596959b1ff0f2aa99d669f6b2db4da88677dd6a60a8a38267ec4400b9",
-          "registration_program_id": "a908a461bf129a507a927fef446262c2428a082f846a78f88a816ba0153dfab1",
-          "merkle_program_id": "a2eda7e5f8fe44b2d119db89ba16dafb1452fe128ed0d526829095fd7018492c"
-        }
-      ]
-    },
-    {
       "reference": "testnet",
-      "description": "LEZ testnet zone (v0.3.0, https://testnet.lez.logos.co) on the Logos blockchain testnet; registry used by the logos-delivery-module logos.test preset",
+      "description": "The Logos testnet zone on the LEZ v0.4.0 line: the relay and mix registries of logos-lez-rln's planned deployment devnet-0.4",
       "sequencer": "https://testnet.lez.logos.co/",
       "registries": [
         {
-          "deployment": "testnet-v03-z3",
-          "config_account": "J3NXPWUspX2zqJU3tUbR6MHmm83aJc5AzvidEaBBKnat",
-          "tree_id": "4f3e8ef1b38ae86eb1e8180f6b864b10f0e5ff45b1a2e5ff84d8562b40fa0fc9",
-          "registration_program_id": "eb53eb29132ef2a4ae1073ee206ac584a7aeea560146c3a600f5f4034703ca68",
-          "merkle_program_id": "0a69f1b28291d32dc2d3442c2f333c22e5cfae891eb9a7e184b31c32156a8cee"
+          "deployment": "devnet-0.4-relay",
+          "config_account": "GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P",
+          "tree_id": "1902c28c9b3e2072224c4c9954b524985da6f97ab591c4a036ecb47d6c1def55",
+          "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c",
+          "merkle_program_id": "62cdc436a2a48065402f2da8f0a75ec332dc9fc1ab53fca0ce6d291b1cd3c6eb"
+        },
+        {
+          "deployment": "devnet-0.4-mix",
+          "config_account": "3eZZ7jwyqZkv3y2x6sYXfbTkn2jkYMMNzEbgTmAWsNi8",
+          "tree_id": "057fcf9427cb19fb7c0947136a9a9ef2099c32bbda7f14b44fc785882c3d629f",
+          "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c",
+          "merkle_program_id": "62cdc436a2a48065402f2da8f0a75ec332dc9fc1ab53fca0ce6d291b1cd3c6eb"
         }
       ]
     }

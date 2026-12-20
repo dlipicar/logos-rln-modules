@@ -1,9 +1,8 @@
-# LEZ v0.3.1's `wallet_ffi` and its standalone sequencer, built with our own copy of LEZ's
-# recipe (plan §3.12, DECISIONS G546, G549). LEZ is taken by commit (`1a003bfb`, which tag
-# v0.3.1 names) with the inputs logos-lez-rln-module's lock gives it: LEZ's own lock, except
-# rust-overlay, which the module overrides (`3100cf6f`, Rust 1.99.0). Nothing in LEZ is
-# patched: the build arguments below repeat LEZ's flake.nix `commonArgs` (l.60-183 at
-# 1a003bfb) and its `walletFfiPackage` (l.184-198), with three changes, all for macOS:
+# LEZ v0.4.1's `core_ffi` and its standalone sequencer, built with our own copy of LEZ's
+# recipe (plan §3.12, DECISIONS G546, G549). LEZ is taken by commit (`34782113`, which tag
+# v0.4.1 names) with its own lock and `rust-toolchain.toml`. Nothing in LEZ is patched: the
+# build arguments below repeat LEZ's flake.nix `commonArgs` (l.116-141 at 34782113) and its
+# `coreFfiPackage` (l.143-157), with three changes, all for macOS:
 #
 # 1. [G549] The Metal Toolchain is pinned. `metalToolchain` is a derivation attribute, so it is
 #    hashed into every derivation made from `commonArgs`, and our `xcrun` (itself a hashed
@@ -37,39 +36,9 @@ let
   };
   lib = pkgs.lib;
   isDarwin = pkgs.stdenv.isDarwin;
-  rustToolchain = pkgs.rust-bin.stable.latest.default;
+  rustToolchain = pkgs.rust-bin.fromRustupToolchainFile "${lez}/rust-toolchain.toml";
   craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
   src = lez.outPath;
-  cargoLock = builtins.fromTOML (builtins.readFile "${lez}/Cargo.lock");
-
-  # LEZ flake.nix:67-100, unchanged: the risc0 recursion archive, found from the lock. Its
-  # origin answers 403; the Logos cache holds the fixed-output path (L16).
-  risc0CircuitRecursion = builtins.head (
-    builtins.filter (p: p.name == "risc0-circuit-recursion") cargoLock.package
-  );
-  risc0CircuitRecursionCrate = pkgs.fetchurl {
-    url = "https://static.crates.io/crates/risc0-circuit-recursion/${risc0CircuitRecursion.version}/download";
-    sha256 = risc0CircuitRecursion.checksum;
-    name = "risc0-circuit-recursion-${risc0CircuitRecursion.version}.crate";
-  };
-  recursionZkrHash =
-    let
-      hashFile =
-        pkgs.runCommand "extract-risc0-recursion-zkr-hash" { nativeBuildInputs = [ pkgs.gnutar ]; }
-          ''
-            tmp=$(mktemp -d)
-            tar xf ${risc0CircuitRecursionCrate} -C "$tmp"
-            hash=$(grep -o '"[0-9a-f]\{64\}"' \
-              "$tmp/risc0-circuit-recursion-${risc0CircuitRecursion.version}/build.rs" \
-              | head -1 | tr -d '"')
-            printf '%s' "$hash" > $out
-          '';
-    in
-    builtins.replaceStrings [ "\n" " " ] [ "" "" ] (builtins.readFile hashFile);
-  recursionZkr = pkgs.fetchurl {
-    url = "https://risc0-artifacts.s3.us-west-2.amazonaws.com/zkr/${recursionZkrHash}.zip";
-    sha256 = recursionZkrHash;
-  };
 
   # [G549] The pinned Metal Toolchain: the `Identifier` of its `ToolchainInfo.plist`. On the
   # Mac it is the component's build 27B47 (`metal --version`: metalfe-32023.922.4), which
@@ -135,7 +104,7 @@ let
     exec "$cand" "''${args[@]}"
   '';
 
-  # LEZ flake.nix:153-183, with the three changes above.
+  # LEZ flake.nix:116-141, with the three changes above.
   commonArgs = {
     inherit src;
     buildInputs = [
@@ -152,7 +121,6 @@ let
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
     LBC_ROOT_DIR = logos-blockchain-circuits.packages.${system}.default;
     RAPIDSNARK_LIB_DIR = rust-rapidsnark.packages.${system}.rapidsnark;
-    RECURSION_SRC_PATH = "${recursionZkr}";
     preBuild = ''
       export HOME=$(mktemp -d)
     ''
@@ -164,33 +132,33 @@ let
     LCN_METAL_TOOLCHAIN = metalToolchain;
   };
 
-  version = "0.3.1";
+  version = "0.4.1";
 
-  walletFfiArgs = "-p wallet-ffi";
-  walletFfiDeps = craneLib.buildDepsOnly (
+  coreFfiArgs = "-p core_ffi";
+  coreFfiDeps = craneLib.buildDepsOnly (
     commonArgs
     // {
-      pname = "lcn-lez-wallet-ffi"; # crane adds "-deps"
+      pname = "lcn-lez-core-ffi"; # crane adds "-deps"
       inherit version;
-      cargoExtraArgs = walletFfiArgs;
+      cargoExtraArgs = coreFfiArgs;
     }
   );
-  # LEZ flake.nix:184-198: `prove` on (wallet-ffi's default features), the header, and the
+  # LEZ flake.nix:143-157: `prove` on (core_ffi's default features), the header, and the
   # dylib's install name.
-  walletFfi = craneLib.buildPackage (
+  coreFfi = craneLib.buildPackage (
     commonArgs
     // {
-      pname = "lcn-lez-wallet-ffi";
+      pname = "lcn-lez-core-ffi";
       inherit version;
-      cargoArtifacts = walletFfiDeps;
-      cargoExtraArgs = walletFfiArgs;
+      cargoArtifacts = coreFfiDeps;
+      cargoExtraArgs = coreFfiArgs;
       doCheck = false;
       postInstall = ''
         mkdir -p $out/include
-        cp lez/wallet-ffi/wallet_ffi.h $out/include/
+        cp lez/core_ffi/core_ffi.h $out/include/
       ''
       + lib.optionalString isDarwin ''
-        install_name_tool -id @rpath/libwallet_ffi.dylib $out/lib/libwallet_ffi.dylib
+        install_name_tool -id @rpath/libcore_ffi.dylib $out/lib/libcore_ffi.dylib
       '';
     }
   );
@@ -215,9 +183,9 @@ let
       cargoArtifacts = sequencerDeps;
       cargoExtraArgs = sequencerArgs;
       doCheck = false;
-      # The debug configuration the local runs start from (plan §5).
+      # The configuration the local runs start from (plan §5).
       postInstall = ''
-        install -Dm644 lez/sequencer/service/configs/debug/sequencer_config.json \
+        install -Dm644 lez/configs/docker-all-in-one/sequencer_config.json \
           $out/share/lez/sequencer_config.debug.json
       '';
     }
@@ -228,22 +196,21 @@ in
     pkgs
     rustToolchain
     craneLib
-    recursionZkr
     metalToolchain
     xcrun
-    walletFfi
-    walletFfiDeps
+    coreFfi
+    coreFfiDeps
     sequencer
     sequencerDeps
     ;
-  # LEZ's own `wallet_ffi` at this pin, which the Logos cache holds: named only so the
+  # LEZ's own `core_ffi` at this pin, which the Logos cache holds: named only so the
   # "ours, not LEZ's" check can compare it (§3.12, check 3). Nothing builds against it.
-  lezWalletFfi = lez.packages.${system}.wallet;
+  lezCoreFfi = lez.packages.${system}.core;
   # Every derivation the pin must reach (§3.12, check 1).
   pinnedDerivations = {
     inherit
-      walletFfiDeps
-      walletFfi
+      coreFfiDeps
+      coreFfi
       sequencerDeps
       sequencer
       ;

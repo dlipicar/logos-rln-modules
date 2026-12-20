@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # lez_rln_module's public-send test (plan §4's local gate, planning's rulings of 2026-11-27) [IMPL].
-# The real library, LEZ's stock sequencer on loopback, and the driver (LEZ's wallet_ffi):
+# The real library, LEZ's stock sequencer on loopback, and the driver (LEZ's core_ffi):
 #
-#   0. the module and the driver load one wallet_ffi, by store path;
+#   0. the module and the driver load one core_ffi, by store path;
 #   1. the driver makes the test's account with LEZ's own code (as logos-lez-rln's mint_payer);
 #   2. a scratch copy of LEZ's debug sequencer config funds it at genesis and sets a 1 s block
 #      (logos-lez-rln dev.sh's two edits), with its own home and loopback gossip. The pinned
@@ -16,7 +16,7 @@
 #
 # Usage: public-send.sh <work dir>   (made fresh; on APFS on macOS, outside the repository)
 # Environment: LEZ_RLN_MODULE (the module package), LEZ_SEQUENCER (the lez-sequencer package),
-# LEZ_WALLET_FFI (the wallet-ffi package), PUBLIC_SEND_DRIVER and PUBLIC_SEND_TEST (the two
+# LEZ_CORE_FFI (the core-ffi package), PUBLIC_SEND_DRIVER and PUBLIC_SEND_TEST (the two
 # programs here, built against them), PORT (default 13041). Needs python3 and bash.
 set -euo pipefail
 work=$1
@@ -39,48 +39,55 @@ die() {
   exit 1
 }
 
-# 0. One wallet_ffi.
+# 0. One core_ffi.
 rpaths() {
   case $(uname -s) in
     Darwin) otool -l "$1" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' ;;
     *) readelf -d "$1" | sed -n 's/.*(R[UN]*PATH).*\[\(.*\)\]/\1/p' | tr ':' '\n' ;;
   esac
 }
-want=$LEZ_WALLET_FFI/lib
+want=$LEZ_CORE_FFI/lib
 for f in "$lib" "$driver"; do
-  rpaths "$f" | grep -qx "$want" || die "$f does not load wallet_ffi from $want: $(rpaths "$f" | tr '\n' ' ')"
-  if rpaths "$f" | grep -v -x "$want" | grep -q wallet-ffi; then
-    die "$f names another wallet_ffi: $(rpaths "$f" | tr '\n' ' ')"
+  rpaths "$f" | grep -qx "$want" || die "$f does not load core_ffi from $want: $(rpaths "$f" | tr '\n' ' ')"
+  if rpaths "$f" | grep -v -x "$want" | grep -q core-ffi; then
+    die "$f names another core_ffi: $(rpaths "$f" | tr '\n' ' ')"
   fi
 done
 say "0: the module and the driver load $want"
 
 # 1. The test's account.
-read -r acct_hex acct_b58 < <("$driver" new "$work/test-wallet" "$url" 2> "$work/driver-new.log" | tail -1)
-[ ${#acct_hex} -eq 64 ] || die "driver new: $(tail -3 "$work/driver-new.log")"
-say "1: test account $acct_hex ($acct_b58)"
+read -r acct_hex acct_b58 acct_key < <("$driver" new "$work/test-wallet" "$url" 2> "$work/driver-new.log" | tail -1)
+[ ${#acct_hex} -eq 64 ] && [ ${#acct_key} -eq 66 ] || die "driver new: $(tail -3 "$work/driver-new.log")"
+say "1: test account $acct_hex ($acct_b58, key $acct_key)"
 
 # 2. The scratch sequencer config.
 mkdir -p "$work/seq-home"
 python3 -I - "$LEZ_SEQUENCER/share/lez/sequencer_config.debug.json" "$work/sequencer.json" \
-  "$work/seq-home" "$acct_b58" "$genesis_balance" << 'PY'
+  "$work/seq-home" "$acct_key" "$genesis_balance" << 'PY'
 import json, os, sys
-src, dst, home, account_id, balance = sys.argv[1:6]
+src, dst, home, init_key, balance = sys.argv[1:6]
 cfg = json.load(open(src))
 cfg["home"] = home
 cfg["block_create_timeout"] = "1s"
-cfg["gossip"]["listen_addr"] = "/ip4/127.0.0.1/udp/0/quic-v1"
-# Off: unset, LEZ's metrics exporter listens on 0.0.0.0:9000 (sequencer/core/src/config.rs:128-130, 173-175; upstream draft 241).
+cfg.setdefault("gossip", {})["listen_addr"] = "/ip4/127.0.0.1/udp/0/quic-v1"
+# Off: unset, LEZ's metrics exporter listens on 0.0.0.0:9000 (sequencer/core/src/config.rs; upstream draft 241).
 cfg["metrics_address"] = None
-cfg["genesis"] = [
-    e for e in cfg["genesis"] if e.get("supply_account", {}).get("account_id") != account_id
+actions = cfg.setdefault("genesis", {}).setdefault("actions", [])
+actions[:] = [
+    e for e in actions
+    if e.get("supply_account", {}).get("recipient", {}).get("identified", {}).get("key") != init_key
 ]
-cfg["genesis"].append({"supply_account": {"account_id": account_id, "balance": int(balance)}})
+actions.append({
+    "supply_account": {
+        "recipient": {"identified": {"key": init_key}},
+        "balance": int(balance),
+    }
+})
 fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=1)
 PY
-say "2: scratch config: genesis + {account_id: $acct_b58, balance: $genesis_balance}, block_create_timeout 1s, gossip on 127.0.0.1, no metrics exporter, home $work/seq-home"
+say "2: scratch config: genesis + {key: $acct_key, balance: $genesis_balance}, block_create_timeout 1s, gossip on 127.0.0.1, no metrics exporter, home $work/seq-home"
 
 # 3. The sequencer, and the test account's genesis balance.
 "$LEZ_SEQUENCER/bin/sequencer_service" "$work/sequencer.json" --home "$work/seq-home" \

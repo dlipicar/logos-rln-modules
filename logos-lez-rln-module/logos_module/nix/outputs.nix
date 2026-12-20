@@ -39,7 +39,7 @@ let
       testSrc
       root
       ;
-    walletFfi = lezBuild.walletFfi;
+    coreFfi = lezBuild.coreFfi;
   };
 in
 {
@@ -47,9 +47,9 @@ in
     lez-rln-module = module.package;
     default = module.package;
     lez-rln-module-stub-wallet = module.stubPackage;
-    wallet-ffi-stub = module.stubWallet;
+    core-ffi-stub = module.stubCore;
     lez-rln-crate = module.stubCrate;
-    wallet-ffi = lezBuild.walletFfi;
+    core-ffi = lezBuild.coreFfi;
     lez-sequencer = lezBuild.sequencer;
   };
   checks =

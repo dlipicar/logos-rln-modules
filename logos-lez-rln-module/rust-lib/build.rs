@@ -14,11 +14,11 @@ fn main() {
         println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={}", map.display());
         println!("cargo:rustc-cdylib-link-arg=-Wl,-z,defs");
     }
-    println!("cargo:rerun-if-env-changed=WALLET_FFI_LIB_DIR");
-    if let Ok(dir) = env::var("WALLET_FFI_LIB_DIR") {
+    println!("cargo:rerun-if-env-changed=CORE_FFI_LIB_DIR");
+    if let Ok(dir) = env::var("CORE_FFI_LIB_DIR") {
         if !dir.is_empty() {
             println!("cargo:rustc-cdylib-link-arg=-L{dir}");
-            println!("cargo:rustc-cdylib-link-arg=-lwallet_ffi");
+            println!("cargo:rustc-cdylib-link-arg=-lcore_ffi");
             println!("cargo:rustc-cdylib-link-arg=-Wl,-rpath,{dir}");
         }
     }

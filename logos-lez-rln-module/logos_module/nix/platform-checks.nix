@@ -15,9 +15,9 @@ let
   drvFile = d: builtins.unsafeDiscardOutputDependency d.drvPath;
   pinned = lib.mapAttrsToList (name: d: "${name}=${drvFile d}") lezBuild.pinnedDerivations;
   wrapperDrv = drvFile lezBuild.xcrun;
-  # LEZ's own `wallet_ffi` path, with no dependency on it: nothing here fetches it.
-  lezPath = builtins.unsafeDiscardStringContext lezBuild.lezWalletFfi.outPath;
-  ours = lezBuild.walletFfi;
+  # LEZ's own `core_ffi` path, with no dependency on it: nothing here fetches it.
+  lezPath = builtins.unsafeDiscardStringContext lezBuild.lezCoreFfi.outPath;
+  ours = lezBuild.coreFfi;
   libName = "liblogos_lez_rln_module.dylib";
   cctools = pkgs.cctools or pkgs.darwin.cctools;
 in
@@ -41,22 +41,22 @@ in
     touch $out
   '';
 
-  # 3. Our derivation, not LEZ's: the module's `wallet_ffi` is our build, and the library loads
+  # 3. Our derivation, not LEZ's: the module's `core_ffi` is our build, and the library loads
   #    it from our path.
-  lez-rln-module-wallet-ffi-ours = pkgs.runCommand "lez-rln-module-wallet-ffi-ours" { } ''
+  lez-rln-module-core-ffi-ours = pkgs.runCommand "lez-rln-module-core-ffi-ours" { } ''
     if [ ${lib.escapeShellArg "${ours}"} = ${lib.escapeShellArg lezPath} ]; then
-      echo "the module's wallet_ffi is LEZ's own derivation (${lezPath})" >&2
+      echo "the module's core_ffi is LEZ's own derivation (${lezPath})" >&2
       exit 1
     fi
     rpaths=$(${cctools}/bin/otool -l ${package}/lib/${libName} \
       | awk '/cmd LC_RPATH/ {getline; getline; print $2}')
     echo "LC_RPATH: $rpaths"
     if [ "$rpaths" != ${lib.escapeShellArg "${ours}/lib"} ]; then
-      echo "the library's rpath is not our wallet_ffi's (${ours}/lib)" >&2
+      echo "the library's rpath is not our core_ffi's (${ours}/lib)" >&2
       exit 1
     fi
     ${cctools}/bin/otool -L ${package}/lib/${libName} \
-      | grep -qF '@rpath/libwallet_ffi.dylib'
+      | grep -qF '@rpath/libcore_ffi.dylib'
     touch $out
   '';
 

@@ -133,9 +133,12 @@ fn the_home_is_the_one_the_crate_provisions_itself() {
         ours.prepare(&settings(Some(URL), network)).unwrap();
 
         let theirs = StateDir::new("crate-home");
-        let env =
-            EnvView { sequencer: URL.to_owned(), network: network.unwrap_or_default().to_owned() };
-        let Plan::Provision { sequencer, binding } = wallet::plan_home(&theirs.home(), &env) else {
+        let make_env = || EnvView {
+            sequencer: URL.to_owned(),
+            network: network.unwrap_or_default().to_owned(),
+        };
+        let Plan::Provision { sequencer, binding } = wallet::plan_home(&theirs.home(), make_env())
+        else {
             panic!("the crate provisions no home");
         };
         wallet::provision_home(&theirs.home(), &sequencer, &binding).unwrap();
@@ -151,7 +154,7 @@ fn the_home_is_the_one_the_crate_provisions_itself() {
             Some(n) => Binding::Recorded { network: n.to_owned(), source: Source::Env },
             None => Binding::Operator,
         };
-        assert_eq!(wallet::plan_home(&ours.home(), &env), Plan::Adopt(binding));
+        assert_eq!(wallet::plan_home(&ours.home(), make_env()), Plan::Adopt(binding));
     }
 }
 
