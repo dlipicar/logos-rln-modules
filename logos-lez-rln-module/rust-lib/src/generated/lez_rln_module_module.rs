@@ -13,7 +13,7 @@ static CALL_SURFACE: [u8; 6930] = [0xa2, 0x67, 0x70, 0x72, 0x69, 0x6d, 0x61, 0x7
 
 /// The binding the hooks receive.
 #[rustfmt::skip]
-pub static BINDING: sdk__::module::Binding = sdk__::module::Binding { module: c"lez_rln_module", exports: t__::EXPORTS, call_surface: ::core::option::Option::Some(&CALL_SURFACE), methods: &["lez_rln.check_registry", "lez_rln.get_fee_state", "lez_rln.get_membership", "lez_rln.get_merkle_proofs", "lez_rln.get_native_balance", "lez_rln.get_registry_bounds", "lez_rln.get_valid_roots", "lez_rln.register_member", "lez_rln.use_network", "lez_rln.wallet_status"] };
+pub static BINDING: sdk__::module::Binding = sdk__::module::Binding { module: c"lez_rln_module", exports: t__::EXPORTS, call_surface: ::core::option::Option::Some(&CALL_SURFACE), accepts_admission_reference: false, methods: &["lez_rln.check_registry", "lez_rln.get_fee_state", "lez_rln.get_membership", "lez_rln.get_merkle_proofs", "lez_rln.get_native_balance", "lez_rln.get_registry_bounds", "lez_rln.get_valid_roots", "lez_rln.register_member", "lez_rln.use_network", "lez_rln.wallet_status"] };
 
 /// `logos_lez_rln_module_MODULE_name` (INTERFACE §2.6).
 #[rustfmt::skip]

@@ -20,8 +20,8 @@ use logos_sdk::runtime_control::logos::module_configuration::{
     ConfigurationInput, ConfigurationValue, SchemaCommitment,
 };
 use logos_sdk::runtime_control::logos::runtime::{
-    ModuleInstanceAddress, ModuleInstanceId, ModuleName, ModuleProviderAddress, ModuleProviderId,
-    RouteId, RuntimeInstanceId,
+    ConsumerReference, ModuleInstanceAddress, ModuleInstanceId, ModuleName, ModuleProviderAddress,
+    ModuleProviderId, RouteId, RuntimeInstanceId,
 };
 use logos_sdk::runtime_control::logos::runtime_control::{
     EstablishRouteResponse, RouteAccess, RouteRecord, RouteState,
@@ -160,10 +160,12 @@ fn a_ready_route() -> Vec<u8> {
         partial: false,
         routes: vec![RouteRecord {
             access: RouteAccess { methods: None, publish_events: None, subscribe_events: None },
-            consumer: ModuleInstanceAddress {
-                module_instance_id: ModuleInstanceId(id("rln-1")),
-                runtime_instance_id: runtime,
-            },
+            consumer: ConsumerReference::LogosNsRuntimeModuleInstanceAddress(
+                ModuleInstanceAddress {
+                    module_instance_id: ModuleInstanceId(id("rln-1")),
+                    runtime_instance_id: runtime,
+                },
+            ),
             decision_id: None,
             expected_contract: None,
             expires_at: None,
@@ -340,6 +342,7 @@ unsafe extern "C" fn rc_connect(
     _: usize,
     _: *const [u8; 32],
     _: *mut LogosRuntimeControlBinding,
+    _: *mut u64,
 ) -> LogosResult {
     LogosResult::OK
 }
@@ -396,6 +399,7 @@ unsafe extern "C" fn route_observe_subscription(
 static RC_VTABLE: LogosRuntimeControlVtable = LogosRuntimeControlVtable {
     abi_version: LOGOS_RUNTIME_CONTROL_VTABLE_ABI_VERSION,
     struct_size: size_of::<LogosRuntimeControlVtable>(),
+    schema_root: logos_sdk::runtime_control::PRIMARY_ROOT,
     call: Some(rc_call),
     release_response: Some(rc_free),
     subscribe: Some(rc_subscribe),
