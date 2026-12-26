@@ -82,10 +82,16 @@ let
           exit 1
         fi
       done
-      if ! diff -u ${lezContract} ${genDir}/lez_rln_module.cddl; then
-        echo "rust-lib/src/generated/lez_rln_module.cddl is out of date" >&2
-        exit 1
-      fi
+      # The consumer side of lez_rln_module, from that module's own contract.
+      mkdir -p $TMPDIR/lez
+      ${lcnCommon} describe --out:$TMPDIR/lez ${lezContract}
+      ${logosSdkGen} render --out $TMPDIR/lez $TMPDIR/lez/lez_rln_module.lcnbd
+      for f in lez_rln_module_types.rs lez_rln_module_client.rs; do
+        if ! diff -u "$TMPDIR/lez/$f" "${genDir}/$f"; then
+          echo "rust-lib/src/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
+          exit 1
+        fi
+      done
       runHook postBuild
     '';
     installPhase = ''

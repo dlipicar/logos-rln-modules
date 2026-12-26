@@ -61,14 +61,6 @@ const READY_TIMEOUT_MS: u64 = 10_000;
 const SHUTDOWN_WAIT_MS: u64 = 200;
 const MAX_MESSAGE: usize = 1024;
 
-/// `lez_rln_module`'s contract root (matching `lez_rln_module_module.rs` `CALL_SURFACE`).
-const LEZ_CONTRACT_ROOT: [u8; 32] = [
-    0x06, 0xb2, 0x80, 0x59, 0x38, 0x3f, 0xcd, 0xde, 0x7c, 0x29, 0x84, 0xb9, 0x45, 0xeb, 0x73, 0xf7,
-    0x63, 0x9e, 0x7e, 0x2e, 0xfe, 0x6f, 0x7f, 0x70, 0x55, 0xf6, 0xce, 0x0f, 0xe9, 0x73, 0xb8, 0x6c,
-];
-
-const LEZ_CONTRACT_CDDL: &str = include_str!("generated/lez_rln_module.cddl");
-
 // -- logging ----------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -596,20 +588,6 @@ fn answer_of(meth: &str, raw: Option<Reply>) -> Result<AnswerText, Refusal> {
 
 // -- rln -> lez_rln_module consumer route (logos_sdk::consumer::RouteSet + Client) ------------
 
-fn lez_schema_cbor() -> Vec<u8> {
-    // Deterministic CBOR map matching `logos-sdk-common` `schemaResponse`:
-    // keys ordered by length then lex: "schema" (6), "interface_schemas" (17), "supporting_schemas" (18).
-    let mut out = Vec::with_capacity(LEZ_CONTRACT_CDDL.len() + 64);
-    sdk::cbor::write_map_head(&mut out, 3);
-    sdk::cbor::write_text(&mut out, "schema");
-    sdk::cbor::write_text(&mut out, LEZ_CONTRACT_CDDL);
-    sdk::cbor::write_text(&mut out, "interface_schemas");
-    sdk::cbor::write_array_head(&mut out, 0);
-    sdk::cbor::write_text(&mut out, "supporting_schemas");
-    sdk::cbor::write_array_head(&mut out, 0);
-    out
-}
-
 pub(crate) enum LezOp {
     GetValidRoots {
         rln_account_id_hex: String,
@@ -883,7 +861,7 @@ impl LezRouteSlot {
         let n = NEXT_RC_KEY.fetch_add(1, Ordering::Relaxed);
         let req = EstablishRouteRequest {
             request_key: BoundedText::<1, 128>::new(format!("rln-lez-{n}")).expect("short key"),
-            contract: SchemaCommitment { schema_root: LEZ_CONTRACT_ROOT },
+            contract: SchemaCommitment { schema_root: lez_rln_module_client::CONTRACT_ROOT },
             cardinality: ProviderRequirementCardinality::Single,
             provider: None,
             access: RouteAccess { methods: None, publish_events: None, subscribe_events: None },
@@ -910,11 +888,10 @@ impl LezRouteSlot {
             )));
         }
         let slot_for_end = Arc::downgrade(self);
-        let schema = lez_schema_cbor();
         let route = self.route_set.materialize(
             rec.route.0.as_str(),
-            LEZ_CONTRACT_ROOT,
-            &schema,
+            lez_rln_module_client::CONTRACT_ROOT,
+            lez_rln_module_client::SCHEMA_RESPONSE,
             Some(Box::new(move |code| {
                 if let Some(s) = slot_for_end.upgrade() {
                     if let Some(c) = s.current.lock().unwrap_or_else(|e| e.into_inner()).take() {
