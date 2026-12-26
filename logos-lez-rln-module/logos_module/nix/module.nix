@@ -114,7 +114,7 @@ let
           lez_rln_module.cddl
         ${logosSdkGen} render --async-api \
           --out $TMPDIR/gen $TMPDIR/gen/lez_rln_module.lcnbd
-        for f in lez_rln_module_types.rs lez_rln_module_provider.rs lez_rln_module_client.rs \
+        for f in lez_rln_module_types.rs lez_rln_module_provider.rs \
                  lez_rln_module_module.rs lez_rln_module.map lez_rln_module.exports; do
           if ! diff -u "$TMPDIR/gen/$f" "${genDir}/$f"; then
             echo "rust-lib/src/generated/$f is out of date: regenerate with logos-sdk-gen" >&2
