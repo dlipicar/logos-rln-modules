@@ -6,20 +6,20 @@
   description = "rln_module: RLN membership management as a Logos Core module (Rust SDK)";
 
   inputs = {
-    logos-sdk-common.url = "github:logos-co/logos-sdk-common/cef76dbea36646ac9cb585e67a00b587f967b336";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common/84caacca556b7c3c7e0728796b6e78b8103cf553";
     logos-sdk-nim = {
-      url = "github:logos-co/logos-sdk-nim/9226c7aa24e296728bb3f3dcec15f20389a7c86e";
+      url = "github:logos-co/logos-sdk-nim/f817819f9958d60aefd76e57da3ff51fffc0cf2b";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     # Core and the daemon only for the host-lost check's logosd (nix/module.nix): the same one
     # lcn-node runs, over this flake's common and sdk-nim.
     logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/f1f4a70028a7437799f957b1b5720422062f7bb6";
+      url = "github:logos-co/logos-core-nim/743810af7a56c50796643c5e0cfd223fcb0ca0b5";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };
     logosd-nim = {
-      url = "github:logos-co/logosd-nim/2857cba2e570580e6b38a216ec0b5c4e5448f9bf";
+      url = "github:logos-co/logosd-nim/24921106bbaeccf0a1e8d989848e62826a3cbcf8";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
       inputs.logos-core-nim.follows = "logos-core-nim";
